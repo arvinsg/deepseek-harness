@@ -1,4 +1,4 @@
-// Trusted non-loopback Web access cannot call the loopback-only settings API;
+// A non-loopback browser keeps the welcome acknowledgement process-locally;
 // the notice therefore advances for this browser process and returns on reload.
 import type { Browser, Page } from 'playwright'
 import { chromium } from 'playwright'

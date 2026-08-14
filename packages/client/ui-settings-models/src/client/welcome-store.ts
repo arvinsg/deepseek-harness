@@ -35,7 +35,7 @@ export class WelcomeNoticeStore {
 
   /**
    * @param api - settings wire face used for durable reads and writes.
-   * @param persistence - remote browsers use memory because settings is loopback-only.
+   * @param persistence - remote browsers use memory: the acknowledgement stays process-local off loopback.
    */
   constructor(
     private readonly api: Pick<IApiClient, 'settings'>,

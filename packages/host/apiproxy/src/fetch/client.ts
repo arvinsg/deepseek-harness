@@ -296,7 +296,9 @@ export abstract class AbstractApiClient implements IApiClient {
   }
 
   protected mintRpcId(): RpcId {
-    // crypto.randomUUID is a Web API (browser + Node ≥19): keeps this base platform-neutral.
+    // crypto.randomUUID is a Web API (browser + Node ≥19): keeps this base
+    // platform-neutral. Browsers gate it behind secure contexts; the web
+    // shell fills it from getRandomValues on plain-HTTP remote origins.
     return RpcId(crypto.randomUUID())
   }
 
