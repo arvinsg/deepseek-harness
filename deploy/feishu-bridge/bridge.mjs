@@ -2292,6 +2292,13 @@ function feishuFileType(filePath) {
   return 'stream'
 }
 
+function feishuFileMessageType(filePath) {
+  const type = feishuFileType(filePath)
+  if (type === 'mp4') return 'media'
+  if (type === 'opus') return 'audio'
+  return 'file'
+}
+
 async function sendOneDeliverable(client, chatId, file) {
   const info = statSync(file.path)
   if (!info.isFile()) return
@@ -2321,14 +2328,15 @@ async function sendOneDeliverable(client, chatId, file) {
   })
   const key = upload?.file_key ?? upload?.data?.file_key
   if (!key) throw new Error(`no file_key: ${JSON.stringify(upload).slice(0, 200)}`)
+  const msgType = feishuFileMessageType(file.path)
   const sent = await client.im.message.create({
     params: { receive_id_type: 'chat_id' },
-    data: { receive_id: chatId, msg_type: 'file', content: JSON.stringify({ file_key: key }) },
+    data: { receive_id: chatId, msg_type: msgType, content: JSON.stringify({ file_key: key }) },
   })
   if (sent?.code !== undefined && sent.code !== 0) {
-    throw new Error(`feishu file send error code=${sent.code} msg=${sent.msg}`)
+    throw new Error(`feishu ${msgType} send error code=${sent.code} msg=${sent.msg}`)
   }
-  log('sent file deliverable', file.path)
+  log(`sent ${msgType} deliverable`, file.path)
 }
 
 async function sendDeliverables(client, chatId, files, footer) {
@@ -2343,8 +2351,8 @@ async function sendDeliverables(client, chatId, files, footer) {
       }
       await sendOneDeliverable(client, chatId, file)
     } catch (error) {
-      console.error('send deliverable failed:', file.path, error?.message ?? error)
-      await sendCard(client, chatId, `交付文件发送失败：\`${file.path}\`\n${error?.message ?? error}`, footer).catch(() => {})
+      console.error('send deliverable failed:', file.path, errorDetailOf(error))
+      await sendCard(client, chatId, `交付文件发送失败：\`${file.path}\`\n${errorDetailOf(error).slice(0, 500)}`, footer).catch(() => {})
     }
   }
 }
