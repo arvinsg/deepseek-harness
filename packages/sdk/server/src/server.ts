@@ -36,7 +36,14 @@ import type {
   InitializeParams,
   InitializeResult,
   JsonRpcTransportPeer,
+  ModelsListParams,
+  ModelsListResult,
+  SdkModelInfo,
   SessionEventNotification,
+  SessionModelParams,
+  SessionModelResult,
+  SessionSelectModelParams,
+  SessionSelectModelResult,
   SessionQueryParams,
   SessionQueryResult,
   SessionPromptParams,
@@ -678,6 +685,37 @@ export class HarnessSdkJsonRpcServer {
           ...params.cwd === undefined ? {} : { cwd: params.cwd },
         })
       }
+      case 'models/list':
+        return this.listModels(params as ModelsListParams | undefined)
+      case 'session/selectModel': {
+        if (typeof params?.sessionId !== 'string' || params.sessionId.length === 0) {
+          throw new TypeError('session/selectModel requires a non-empty sessionId')
+        }
+        if (typeof params.provider !== 'string' || params.provider.length === 0) {
+          throw new TypeError('session/selectModel requires a non-empty provider')
+        }
+        if (typeof params.model !== 'string' || params.model.length === 0) {
+          throw new TypeError('session/selectModel requires a non-empty model')
+        }
+        if (params.reasoningEffort !== undefined && (typeof params.reasoningEffort !== 'string' || params.reasoningEffort.length === 0)) {
+          throw new TypeError('session/selectModel reasoningEffort must be a non-empty string')
+        }
+        const unknownKey = Object.keys(params).find(key => !['sessionId', 'provider', 'model', 'reasoningEffort'].includes(key))
+        if (unknownKey !== undefined) {
+          throw new TypeError(`unknown session/selectModel parameter ${JSON.stringify(unknownKey)}; expected sessionId, provider, model, optional reasoningEffort`)
+        }
+        return this.selectSessionModel(params as unknown as SessionSelectModelParams)
+      }
+      case 'session/model': {
+        if (typeof params?.sessionId !== 'string' || params.sessionId.length === 0) {
+          throw new TypeError('session/model requires a non-empty sessionId')
+        }
+        const unknownKey = Object.keys(params).find(key => key !== 'sessionId')
+        if (unknownKey !== undefined) {
+          throw new TypeError(`unknown session/model parameter ${JSON.stringify(unknownKey)}; expected sessionId`)
+        }
+        return this.getSessionModel({ sessionId: params.sessionId })
+      }
       case 'session/resume': {
         if (typeof params?.sessionId !== 'string' || params.sessionId.length === 0) {
           throw new TypeError('session/resume requires a non-empty sessionId string')
@@ -743,6 +781,104 @@ export class HarnessSdkJsonRpcServer {
     return { title: snapshot.title, seq: snapshot.eventSeq }
   }
 
+  /**
+   * Return the models advertised by every registered provider route.
+   * @returns model catalog entries plus the initialized default route.
+   */
+  async listModels(_params?: ModelsListParams): Promise<ModelsListResult> {
+    if (!this.initialized) throw new Error('SDK server is not initialized')
+    const llm = this.ctx.get('llm')
+    if (llm === undefined) throw new Error('SDK server model catalog is unavailable')
+    const models: SdkModelInfo[] = []
+    for (const provider of llm.listProviders()) {
+      let entries
+      try {
+        entries = await llm.listModels(provider.id)
+      } catch (error: unknown) {
+        this.ctx.logger.warn(`sdk-jsonrpc-server: model catalog for provider "${provider.id}" failed: ${error instanceof Error ? error.message : String(error)}`)
+        continue
+      }
+      for (const entry of entries) {
+        models.push({
+          provider: entry.provider,
+          ...(provider.name && provider.name !== provider.id ? { providerName: provider.name } : {}),
+          id: entry.id,
+          name: entry.name,
+          ...(entry.description === undefined ? {} : { description: entry.description }),
+          ...(entry.inputModalities === undefined ? {} : { inputModalities: [...entry.inputModalities] }),
+        })
+      }
+    }
+    return { models, defaultProvider: this.provider, defaultModel: this.model }
+  }
+
+  /**
+   * Select one Session-local model route for subsequent turns.
+   * @param params - target Session and requested provider/model selection.
+   * @returns the accepted selection.
+   */
+  async selectSessionModel(params: SessionSelectModelParams): Promise<SessionSelectModelResult> {
+    if (!this.initialized) throw new Error('SDK server is not initialized')
+    if (typeof params?.sessionId !== 'string' || params.sessionId.length === 0) {
+      throw new TypeError('session/selectModel requires a non-empty sessionId')
+    }
+    if (typeof params.provider !== 'string' || params.provider.length === 0) {
+      throw new TypeError('session/selectModel requires a non-empty provider')
+    }
+    if (typeof params.model !== 'string' || params.model.length === 0) {
+      throw new TypeError('session/selectModel requires a non-empty model')
+    }
+    if (params.reasoningEffort !== undefined && (typeof params.reasoningEffort !== 'string' || params.reasoningEffort.length === 0)) {
+      throw new TypeError('session/selectModel reasoningEffort must be a non-empty string')
+    }
+    const llm = this.ctx.get('llm')
+    if (llm === undefined) throw new Error('SDK server model catalog is unavailable')
+    let available = false
+    try {
+      available = await llm.isModelInCatalog(params.provider, params.model)
+    } catch (error: unknown) {
+      throw new Error(`model unavailable: ${params.provider}/${params.model}: ${error instanceof Error ? error.message : String(error)}`)
+    }
+    if (!available) throw new Error(`model unavailable: ${params.provider}/${params.model}`)
+    const selection = {
+      provider: params.provider,
+      model: params.model,
+      ...(params.reasoningEffort === undefined ? {} : { reasoningEffort: brandString<ReasoningEffortId>(params.reasoningEffort) }),
+    }
+    await llm.resolveCallConfig(selection)
+    const rec = await this.getOrCreateSession(params.sessionId)
+    this.assertLiveAgent(rec, params.sessionId)
+    rec.handle.agent.model.select(selection)
+    return {
+      provider: selection.provider,
+      model: selection.model,
+      ...(selection.reasoningEffort === undefined ? {} : { reasoningEffort: selection.reasoningEffort }),
+    }
+  }
+
+  /**
+   * Read the effective model selection of one Session.
+   * @param params - target Session.
+   * @returns the effective selection and whether it equals the initialized default.
+   */
+  async getSessionModel(params: SessionModelParams): Promise<SessionModelResult> {
+    if (!this.initialized) throw new Error('SDK server is not initialized')
+    if (typeof params?.sessionId !== 'string' || params.sessionId.length === 0) {
+      throw new TypeError('session/model requires a non-empty sessionId')
+    }
+    const rec = await this.getOrCreateSession(params.sessionId)
+    this.assertLiveAgent(rec, params.sessionId)
+    const current = rec.handle.agent.model.current()
+    const provider = current?.provider ?? this.provider
+    const model = current?.model ?? this.model
+    return {
+      provider,
+      model,
+      ...(current?.reasoningEffort === undefined ? {} : { reasoningEffort: current.reasoningEffort }),
+      isDefault: provider === this.provider && model === this.model,
+    }
+  }
+
   private async getOrCreateSession(sessionId: string, cwdOverride?: string): Promise<SessionRecord> {
     if (this.shuttingDown) throw new Error('SDK server is shutting down')
     this.scheduledSessions.delete(sessionId)
@@ -790,21 +926,14 @@ export class HarnessSdkJsonRpcServer {
     const handle = await (resume ? this.ctx.agents.resume({
       resumeSessionId: brandString<SessionId>(sessionId),
       agentOptions,
-      // The initialized route replaces the restored Session's model selection.
+      // Preserve a restored Session's recorded model/selection; AgentModel
+      // falls back to the initialized agentOptions when none was recorded.
       setup: async (agentCtx, agent) => {
         // A Session that records no preset joins the registry default.
         await presets?.mount(agentCtx, presets.presetForSession(agent.session) ?? undefined)
         if (permissionMode !== undefined && permissions !== undefined) {
           permissions.set(agent.session, permissionMode)
         }
-        const previous = agent.model.current()
-        const selection = { ...agentOptions }
-        if (selection.reasoningEffort === undefined && previous !== undefined
-          && previous.provider === selection.provider && previous.model === selection.model
-          && previous.reasoningEffort !== undefined) {
-          selection.reasoningEffort = previous.reasoningEffort
-        }
-        agent.model.select(selection)
       },
     }) : this.ctx.agents.create({
       sessionId: brandString<SessionId>(sessionId),

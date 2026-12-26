@@ -22,6 +22,7 @@ A self-hosted bridge that connects a Feishu (Lark) self-built app bot to a persi
   Supported templates are Feishu header colors (`blue`, `grey`, `red`, `green`, `yellow`, `orange`, `turquoise`, `wathet`, `violet`, `indigo`, `purple`, `carmine`).
 - Scheduled tasks (`schedule_create` / `schedule_edit`) are delivered back to the bound Feishu session; background scheduled turns are forwarded to the chat as live cards.
 - `/schedules` lists the tasks stored in the current instance's `DSH_HOME/storages/schedule.json`.
+- Per-session DSH model selection: `/models` lists models from the SDK runtime provider catalog, `/model <selector>` switches the current session model and persists a `model/selection` event, and `/model default` restores the initialized route. SDK RPCs `models/list`, `session/selectModel`, and `session/model` back this feature; resumed sessions preserve their recorded model selection.
 - Multiple instances can run side by side using `BRIDGE_ENV_FILE`, `BRIDGE_LOG_FILE`, `BRIDGE_STATE`, and `DSH_HOME`.
 
 ## Repository layout
@@ -82,11 +83,13 @@ Create a Feishu **self-built app**:
 
 | Command | Description |
 |---|---|
-| `/new [title]` | Create a new group chat bound to a fresh session |
+| `/new [title] [--model <n\|name\|id>]` | Create a new group chat bound to a fresh session, optionally selecting the DSH model |
 | `/sessions` | List sessions |
 | `/switch <n\|prefix>` | Switch active session in a private chat |
 | `/title <title>` | Rename the session and its group chat |
 | `/cwd [dir\|default]` | Show or change the session working directory |
+| `/models` | List DSH provider models with default/current markers |
+| `/model [n\|name\|id]` | Show or switch the current DSH session model; `/model default` restores the initialized default |
 | `/projects` | List projects registered in DSH Web |
 | `/project new <n\|title\|path> [\| group title]` | Create a project group chat |
 | `/project use <n\|title\|path>` | Switch current session working directory to a project |

@@ -155,6 +155,61 @@ export interface SessionWorkingDirectoryResult {
   cwd: string
 }
 
+/** One model advertised by the SDK runtime provider catalog. */
+export interface SdkModelInfo {
+  /** Registered provider route that serves the model. */
+  provider: string
+  /** Human-readable provider display name, when different from the route id. */
+  providerName?: string
+  /** Provider-owned model id. */
+  id: string
+  /** Human-readable model name for selectors. */
+  name: string
+  /** Optional model description. */
+  description?: string
+  /** Accepted input modalities, when advertised by the adapter. */
+  inputModalities?: readonly string[]
+}
+
+/** Request the SDK runtime's available provider/model catalog. */
+export interface ModelsListParams {}
+
+/** Available models and the initialized default route. */
+export interface ModelsListResult {
+  models: SdkModelInfo[]
+  defaultProvider: string
+  defaultModel: string
+}
+
+/** Select the model used by one SDK-owned Session from its next turn. */
+export interface SessionSelectModelParams {
+  sessionId: string
+  provider: string
+  model: string
+  reasoningEffort?: string
+}
+
+/** Accepted Session-local model selection. */
+export interface SessionSelectModelResult {
+  provider: string
+  model: string
+  reasoningEffort?: string
+}
+
+/** Request the effective model of one SDK-owned Session. */
+export interface SessionModelParams {
+  sessionId: string
+}
+
+/** Effective Session-local model selection. */
+export interface SessionModelResult {
+  provider: string
+  model: string
+  reasoningEffort?: string
+  /** Whether the session currently uses the initialized default route. */
+  isDefault: boolean
+}
+
 /** Deployment-mapped SDK outcome: `ok` for an accepted result, `error` otherwise. */
 export type SdkRunStatus = 'ok' | 'error'
 
@@ -221,7 +276,10 @@ export interface HarnessSdkRequestMap {
   'initialize': { params: InitializeParams; result: InitializeResult }
   'session/prompt': { params: SessionPromptParams; result: SessionPromptResult }
   'session/query': { params: SessionQueryParams; result: SessionQueryResult }
+  'models/list': { params: ModelsListParams | undefined; result: ModelsListResult }
   'session/resume': { params: SessionResumeParams; result: Record<string, never> }
+  'session/selectModel': { params: SessionSelectModelParams; result: SessionSelectModelResult }
+  'session/model': { params: SessionModelParams; result: SessionModelResult }
   'session/wait': { params: SessionWaitParams; result: Record<string, never> }
   'session/working-directory/get': { params: SessionWorkingDirectoryParams; result: SessionWorkingDirectoryResult }
   'session/working-directory/set': { params: SessionWorkingDirectorySetParams; result: SessionWorkingDirectoryResult }

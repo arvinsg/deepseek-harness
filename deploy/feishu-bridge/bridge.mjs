@@ -328,6 +328,27 @@ class DshRuntime {
     return res
   }
 
+  async listModels() {
+    await this.start()
+    return await this.request('models/list', {}, 30000)
+  }
+
+  async selectSessionModel(sessionId, selection) {
+    await this.start()
+    await this.resumeIfPersisted(sessionId)
+    const res = await this.request('session/selectModel', { sessionId, ...selection }, 60000)
+    this.activeSessions.add(sessionId)
+    return res
+  }
+
+  async getSessionModel(sessionId) {
+    await this.start()
+    await this.resumeIfPersisted(sessionId)
+    const res = await this.request('session/model', { sessionId }, 30000)
+    this.activeSessions.add(sessionId)
+    return res
+  }
+
   async setWorkingDirectory(sessionId, dir) {
     await this.start()
     await this.resumeIfPersisted(sessionId)
@@ -761,6 +782,10 @@ function normalizeState() {
       if (!session.cwd) session.cwd = cfg.workspace
       if (session.workspaceId === undefined) session.workspaceId = null
       if (session.workspaceAttached === undefined) session.workspaceAttached = false
+      if (session.engine !== 'arvinui') {
+        if (!session.provider) session.provider = cfg.provider
+        if (!session.model) session.model = cfg.model
+      }
       validIds.push(id)
     }
 
@@ -859,6 +884,9 @@ async function createSessionRecord(ownerChatId, title, options = {}) {
     workspaceId: options.workspaceId ?? null,
     workspaceAttached: false,
     engine: options.engine ?? 'dsh',
+    provider: options.engine === 'arvinui' ? null : (options.provider ?? cfg.provider),
+    model: options.engine === 'arvinui' ? null : (options.model ?? cfg.model),
+    modelName: options.engine === 'arvinui' ? null : (options.modelName ?? null),
     arvinuiProjectId: options.arvinuiProjectId ?? null,
     arvinuiProjectName: options.arvinuiProjectName ?? null,
     arvinuiProjectPath: options.arvinuiProjectPath ?? null,
@@ -918,6 +946,8 @@ const HELP_TEXT = [
   '- `/switch <编号|ID前缀>` 在主私聊中切换当前会话',
   '- `/title <新标题>` 重命名当前会话（群聊会同步修改飞书群名）',
   '- `/cwd <目录>` 切换当前会话的工作目录；`/cwd` 查看，`/cwd default` 恢复默认',
+  '- `/models` 列出当前可用的 DSH 模型',
+  '- `/model [编号|模型名称|模型ID]` 查看或切换当前会话模型；`/model default` 恢复默认',
   '- `/projects` 列出 DSH Web 已注册的项目',
   '- `/project new <编号|标题|路径> [| 群标题]` 为 Web 项目创建飞书会话群',
   '- `/project use <编号|标题|路径>` 把当前会话工作目录切到该项目',
@@ -1581,6 +1611,156 @@ async function handleArvinuiCommand(client, chatId, openId, args) {
     '- `/arvinui sessions <项目> new [| 群标题]` 创建新会话群',
     '- `/arvinui sessions <项目> <会话编号> [| 群标题]` 复用已有会话群',
   ].join('\n'))
+}
+
+function modelLabel(entry) {
+  if (!entry) return ''
+  const name = entry.name || entry.id || ''
+  const id = entry.id || ''
+  if (name && id && name !== id) return `${name}（\`${id}\`）`
+  return `\`${id || name}\``
+}
+
+function modelRouteLabel(entry) {
+  if (!entry) return ''
+  return `\`${entry.provider || cfg.provider}/${entry.id || ''}\``
+}
+
+function resolveModelSelector(selector, models) {
+  const value = String(selector ?? '').trim()
+  if (!value) return { matches: [] }
+  if (/^\d+$/.test(value)) {
+    const index = Number(value) - 1
+    return index >= 0 && index < models.length ? { match: models[index] } : { matches: [] }
+  }
+  const routeOf = model => `${model.provider}/${model.id}`
+  const exact = models.find(model =>
+    model.id === value || model.name === value || routeOf(model) === value || `${model.provider}/${model.name}` === value)
+  if (exact) return { match: exact }
+  const lower = value.toLowerCase()
+  const exactLower = models.find(model =>
+    [model.id, model.name, routeOf(model), `${model.provider}/${model.name}`]
+      .some(candidate => String(candidate ?? '').toLowerCase() === lower))
+  if (exactLower) return { match: exactLower }
+  const matches = models.filter(model =>
+    [model.id, model.name, model.provider, model.providerName, routeOf(model)]
+      .some(candidate => String(candidate ?? '').toLowerCase().includes(lower)))
+  return matches.length === 1 ? { match: matches[0] } : { matches }
+}
+
+function selectableModels(catalog) {
+  const models = Array.isArray(catalog?.models) ? catalog.models : []
+  const defaultProvider = catalog?.defaultProvider || cfg.provider
+  const preferred = models.filter(model => model.provider === defaultProvider)
+  return preferred.length > 0 ? preferred : models
+}
+
+function formatModelsMarkdown(catalog, session) {
+  const models = selectableModels(catalog)
+  const defaultProvider = catalog?.defaultProvider || cfg.provider
+  const defaultModel = catalog?.defaultModel || cfg.model
+  const currentProvider = session && session.engine !== 'arvinui' ? (session.provider || cfg.provider) : defaultProvider
+  const currentModel = session && session.engine !== 'arvinui' ? (session.model || cfg.model) : defaultModel
+  const defaultEntry = models.find(model => model.provider === defaultProvider && model.id === defaultModel)
+  const lines = [
+    '**可用模型**',
+    '',
+    `默认：${defaultEntry ? modelLabel(defaultEntry) : `\`${defaultProvider}/${defaultModel}\``}`,
+    '',
+  ]
+  if (models.length === 0) {
+    lines.push('当前没有可用模型。')
+  } else {
+    models.forEach((model, index) => {
+      const marks = []
+      if (model.provider === defaultProvider && model.id === defaultModel) marks.push('默认')
+      if (model.provider === currentProvider && model.id === currentModel) marks.push('当前')
+      const caps = Array.isArray(model.inputModalities) && model.inputModalities.includes('image') ? ' · 支持图片' : ''
+      const providerName = model.providerName && model.providerName !== model.provider ? ` · ${model.providerName}` : ''
+      lines.push(`${index + 1}. **${model.name || model.id}**${marks.length ? ` · ${marks.join(' / ')}` : ''}`)
+      lines.push(`   ${modelRouteLabel(model)}${providerName}${caps}`)
+    })
+  }
+  lines.push('', '`/model <编号|模型名称|模型ID>` 切换当前会话模型；`/model default` 恢复默认。')
+  return lines.join('\n')
+}
+
+async function handleModelCommand(client, chatId, selector) {
+  const session = activeSessionOf(chatId)
+  if (!session) {
+    await sendCard(client, chatId, '当前还没有会话，请先发消息或 `/new` 创建会话后再选择模型。')
+    return
+  }
+  if (session.engine === 'arvinui') {
+    await sendCard(client, chatId, '当前是 Arvin UI 会话，模型由 Arvin UI 自己的配置管理；`/models` 和 `/model` 只对 DSH 会话生效。', sessionFooter(session))
+    return
+  }
+  let catalog
+  try {
+    catalog = await runtime.listModels()
+  } catch (error) {
+    console.error('list models failed:', error?.message ?? error)
+    await sendCard(client, chatId, `读取模型列表失败：${error?.message ?? error}`, sessionFooter(session))
+    return
+  }
+  const models = selectableModels(catalog)
+  const raw = String(selector ?? '').trim()
+  if (!raw) {
+    const currentProvider = session.provider || cfg.provider
+    const currentModel = session.model || cfg.model
+    const current = models.find(model => model.provider === currentProvider && model.id === currentModel)
+    await sendCard(client, chatId, [
+      '**当前模型**',
+      '',
+      `- 会话：**${session.title}**`,
+      `- 模型：${current ? (current.name || current.id) : `\`${currentModel}\``}`,
+      `- 路由：${modelRouteLabel(current ?? { provider: currentProvider, id: currentModel })}`,
+      ...(session.modelName && !current ? [`- 名称：${session.modelName}`] : []),
+      '',
+      '发送 `/models` 查看可用模型；`/model <编号|模型名称|模型ID>` 切换；`/model default` 恢复默认。',
+    ].join('\n'), sessionFooter(session))
+    return
+  }
+  let target
+  if (['default', '默认'].includes(raw.toLowerCase())) {
+    const defaultProvider = catalog?.defaultProvider || cfg.provider
+    const defaultModel = catalog?.defaultModel || cfg.model
+    target = models.find(model => model.provider === defaultProvider && model.id === defaultModel)
+      ?? { provider: defaultProvider, id: defaultModel, name: defaultModel }
+  } else {
+    const resolved = resolveModelSelector(raw, models)
+    if (!resolved.match) {
+      const hint = resolved.matches?.length > 1
+        ? `匹配到多个模型，请用编号或更完整名称：\n\n${resolved.matches.map(model => `- ${models.indexOf(model) + 1}. ${model.name || model.id}（\`${model.provider}/${model.id}\`）`).join('\n')}`
+        : `没找到模型 "${raw}"，发送 \`/models\` 查看可用列表。`
+      await sendCard(client, chatId, hint, sessionFooter(session))
+      return
+    }
+    target = resolved.match
+  }
+  try {
+    const selected = await runtime.selectSessionModel(session.id, { provider: target.provider, model: target.id })
+    session.provider = selected?.provider || target.provider
+    session.model = selected?.model || target.id
+    session.modelName = target.name || target.id
+    session.updatedAt = nowIso()
+    await saveState()
+    const effect = sessionQueues.has(session.id)
+      ? '当前会话正在处理上一条消息，新模型将在下一轮生效。'
+      : '新模型将从下一轮请求开始生效。'
+    await sendCard(client, chatId, [
+      '**模型已切换**',
+      '',
+      `- 会话：**${session.title}**`,
+      `- 模型：${target.name || target.id}`,
+      `- 路由：${modelRouteLabel(target)}`,
+      '',
+      effect,
+    ].join('\n'), sessionFooter(session))
+  } catch (error) {
+    console.error('select model failed:', error?.message ?? error)
+    await sendCard(client, chatId, `切换模型失败：${error?.message ?? error}`, sessionFooter(session))
+  }
 }
 
 function webLogPath() {
@@ -2344,6 +2524,28 @@ async function handleImmediateCommand(client, chatId, text, openId) {
     return true
   }
 
+  if (lower === '/models' || lower === '/model list' || lower === '/model models') {
+    const session = activeSessionOf(chatId)
+    if (session?.engine === 'arvinui') {
+      await sendCard(client, chatId, '当前是 Arvin UI 会话，模型由 Arvin UI 自己的配置管理；`/models` 只对 DSH 会话生效。', sessionFooter(session))
+      return true
+    }
+    try {
+      const catalog = await runtime.listModels()
+      await sendCard(client, chatId, formatModelsMarkdown(catalog, session), sessionFooter(session))
+    } catch (error) {
+      console.error('list models failed:', error?.message ?? error)
+      await sendCard(client, chatId, `读取模型列表失败：${error?.message ?? error}`)
+    }
+    return true
+  }
+
+  const modelMatch = /^\/model(?:\s+([\s\S]+))?$/i.exec(trimmed)
+  if (modelMatch) {
+    await handleModelCommand(client, chatId, (modelMatch[1] ?? '').trim())
+    return true
+  }
+
   const arvinuiMatch = /^\/arvinui(?:\s+([\s\S]+))?$/i.exec(trimmed)
   if (arvinuiMatch) {
     await handleArvinuiCommand(client, chatId, openId, (arvinuiMatch[1] ?? '').trim())
@@ -2455,25 +2657,85 @@ async function handleImmediateCommand(client, chatId, text, openId) {
 
   const newMatch = /^\/(?:new|reset)(?:\s+([\s\S]+))?$/i.exec(trimmed)
   if (newMatch) {
-    const title = (newMatch[1] ?? '').trim()
+    let title = (newMatch[1] ?? '').trim()
+    let modelTarget
+    const modelFlag = /(?:^|\s+)--model(?:=|\s+)(\S+)\s*$/i.exec(title)
+    if (modelFlag) {
+      const selector = modelFlag[1]
+      title = title.slice(0, modelFlag.index).trim()
+      try {
+        const catalog = await runtime.listModels()
+        const models = selectableModels(catalog)
+        if (['default', '默认'].includes(selector.toLowerCase())) {
+          const defaultProvider = catalog?.defaultProvider || cfg.provider
+          const defaultModel = catalog?.defaultModel || cfg.model
+          modelTarget = models.find(model => model.provider === defaultProvider && model.id === defaultModel)
+            ?? { provider: defaultProvider, id: defaultModel, name: defaultModel }
+        } else {
+          const resolved = resolveModelSelector(selector, models)
+          if (!resolved.match) {
+            const hint = resolved.matches?.length > 1
+              ? `匹配到多个模型，请用编号或更完整名称：\n\n${resolved.matches.map(model => `- ${models.indexOf(model) + 1}. ${model.name || model.id}（\`${model.provider}/${model.id}\`）`).join('\n')}`
+              : `没找到模型 "${selector}"，发送 \`/models\` 查看可用列表。`
+            await sendCard(client, chatId, hint)
+            return true
+          }
+          modelTarget = resolved.match
+        }
+      } catch (error) {
+        console.error('resolve model for new session failed:', error?.message ?? error)
+        await sendCard(client, chatId, `读取模型列表失败：${error?.message ?? error}`)
+        return true
+      }
+    }
     try {
       const { session, groupChatId } = await createSessionWithGroup(client, chatId, openId, title)
+      let modelLine = ''
+      if (modelTarget) {
+        try {
+          const selected = await runtime.selectSessionModel(session.id, { provider: modelTarget.provider, model: modelTarget.id })
+          session.provider = selected?.provider || modelTarget.provider
+          session.model = selected?.model || modelTarget.id
+          session.modelName = modelTarget.name || modelTarget.id
+          session.updatedAt = nowIso()
+          await saveState()
+          modelLine = `\n- 模型：${modelTarget.name || modelTarget.id}（\`${session.provider}/${session.model}\`）`
+        } catch (error) {
+          console.error('apply model to new session failed:', error?.message ?? error)
+          await sendCard(client, groupChatId, `会话已创建，但设置模型失败：${error?.message ?? error}`)
+        }
+      }
       const footer = sessionFooter(session)
       await sendCard(client, groupChatId, [
         '**新会话已创建**',
         '',
         `- 标题：**${session.title}**`,
-        `- ID：\`${session.id}\``,
+        `- ID：\`${session.id}\`${modelLine}`,
         '',
         '直接在这个群聊里发消息即可。',
         '在飞书群设置里修改群名称会自动同步为会话名；也可以发送 `/title <新标题>`。',
       ].join('\n'), footer)
-      await sendCard(client, chatId, `已创建新会话群聊 **${session.title}**，请在飞书聊天列表打开这个群聊开始对话。\n\n群 ID：\`${groupChatId}\``, footer)
+      await sendCard(client, chatId, `已创建新会话群聊 **${session.title}**，请在飞书聊天列表打开这个群聊开始对话。\n\n群 ID：\`${groupChatId}\`${modelLine}`, footer)
     } catch (error) {
       console.error('create session group failed:', error?.response?.data ?? error?.message ?? error)
       const controlChatId = controlChatIdOf(chatId)
       const session = await createSessionRecord(controlChatId, title, { ownerOpenId: openId })
-      await sendCard(client, chatId, `建群失败（${error?.message ?? error}），已在当前聊天创建会话 **${session.title}**。`, sessionFooter(session))
+      let modelLine = ''
+      if (modelTarget) {
+        try {
+          const selected = await runtime.selectSessionModel(session.id, { provider: modelTarget.provider, model: modelTarget.id })
+          session.provider = selected?.provider || modelTarget.provider
+          session.model = selected?.model || modelTarget.id
+          session.modelName = modelTarget.name || modelTarget.id
+          session.updatedAt = nowIso()
+          await saveState()
+          modelLine = `\n模型：${modelTarget.name || modelTarget.id}（\`${session.provider}/${session.model}\`）`
+        } catch (modelError) {
+          console.error('apply model to fallback session failed:', modelError?.message ?? modelError)
+          modelLine = `\n模型设置失败：${modelError?.message ?? modelError}`
+        }
+      }
+      await sendCard(client, chatId, `建群失败（${error?.message ?? error}），已在当前聊天创建会话 **${session.title}**。${modelLine}`, sessionFooter(session))
     }
     return true
   }
@@ -2493,7 +2755,8 @@ async function handleImmediateCommand(client, chatId, text, openId) {
       const kind = s.chatType === 'group' ? '群聊' : '私聊'
       const engine = s.engine === 'arvinui' ? `Arvin UI${s.arvinuiProjectName ? ` · ${s.arvinuiProjectName}` : ''}` : 'DSH'
       lines.push(`${i + 1}. **${s.title}**${active}`)
-      lines.push(`   ${kind} · ${engine} · \`${s.id}\` · 更新于 ${formatTimestamp(s.updatedAt)}`)
+      const modelInfo = s.engine === 'arvinui' ? '' : ` · 模型 ${s.modelName || s.model || cfg.model}`
+      lines.push(`   ${kind} · ${engine}${modelInfo} · \`${s.id}\` · 更新于 ${formatTimestamp(s.updatedAt)}`)
     })
     lines.push('', '`/new [标题]` 新建会话群聊；在主私聊可用 `/switch <编号>` 切换当前会话。')
     await sendCard(client, chatId, lines.join('\n'))
@@ -2528,8 +2791,9 @@ async function handleImmediateCommand(client, chatId, text, openId) {
         '- 权限：完全访问（bypassPermissions）',
       )
     } else {
+      const modelRoute = `${session.provider || cfg.provider} / ${session.model || cfg.model}`
       lines.push(
-        `- 模型：${cfg.provider} / ${cfg.model}`,
+        `- 模型：${session.modelName ? `${session.modelName}（${modelRoute}）` : modelRoute}`,
         `- 工作目录：${session.cwd ?? cfg.workspace}`,
         `- 权限：${cfg.permissionMode}`,
       )
