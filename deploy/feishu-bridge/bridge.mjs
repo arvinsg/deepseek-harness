@@ -18,6 +18,7 @@ import { homedir } from 'node:os'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 import readline from 'node:readline'
+import WebSocket from 'ws'
 
 const HERE = path.dirname(fileURLToPath(import.meta.url))
 const envFile = process.env.BRIDGE_ENV_FILE || path.join(HERE, '.env')
@@ -45,6 +46,9 @@ const cfg = {
   autoApprove: (process.env.DSH_AUTO_APPROVE ?? '1') !== '0',
   stateFile: process.env.BRIDGE_STATE || path.join(HERE, 'state.json'),
   noProxy: process.env.DSH_NO_PROXY || 'localhost,127.0.0.1,::1,localaddress,localdomain.com,.internal',
+  arvinuiBaseUrl: (process.env.ARVINUI_BASE_URL || '').replace(/\/+$/, ''),
+  arvinuiToken: process.env.ARVINUI_TOKEN || '',
+  arvinuiTimeoutMs: Number(process.env.ARVINUI_TIMEOUT_MS || 1800000),
 }
 
 const log = (...args) => console.log(new Date().toISOString(), ...args)
@@ -417,6 +421,239 @@ class DshRuntime {
   }
 }
 
+class ArvinuiClient {
+  constructor(options) {
+    this.baseUrl = options.baseUrl || ''
+    this.token = options.token || ''
+    this.timeoutMs = options.timeoutMs || 1800000
+    this.cookie = ''
+    this.loginPromise = undefined
+  }
+
+  get configured() {
+    return Boolean(this.baseUrl && this.token)
+  }
+
+  requireConfigured() {
+    if (!this.configured) throw new Error('未配置 Arvin UI：请设置 ARVINUI_BASE_URL 和 ARVINUI_TOKEN')
+  }
+
+  async login() {
+    this.requireConfigured()
+    if (this.cookie) return this.cookie
+    if (this.loginPromise) return this.loginPromise
+    this.loginPromise = (async () => {
+      const res = await fetch(`${this.baseUrl}/api/auth/login`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', 'X-Arvin-Request': '1' },
+        body: JSON.stringify({ token: this.token }),
+      })
+      const text = await res.text()
+      let data
+      try { data = text ? JSON.parse(text) : {} } catch { data = { error: text } }
+      if (!res.ok) throw new Error(data?.error || `Arvin UI 登录失败 HTTP ${res.status}`)
+      let cookies = []
+      if (typeof res.headers.getSetCookie === 'function') cookies = res.headers.getSetCookie()
+      else if (res.headers.get('set-cookie')) cookies = [res.headers.get('set-cookie')]
+      const raw = cookies.find(item => item.startsWith('arvin_session_')) ?? cookies[0]
+      const cookie = raw?.split(';')[0]
+      if (!cookie) throw new Error('Arvin UI 登录成功但没有返回会话 Cookie')
+      this.cookie = cookie
+      return cookie
+    })().finally(() => { this.loginPromise = undefined })
+    return this.loginPromise
+  }
+
+  async request(method, apiPath, body, { timeoutMs = 30000, retry = true } = {}) {
+    this.requireConfigured()
+    const cookie = await this.login()
+    const controller = new AbortController()
+    const timer = setTimeout(() => controller.abort(), timeoutMs)
+    try {
+      const headers = { Cookie: cookie, Accept: 'application/json' }
+      const jsonMethod = ['POST', 'PATCH', 'DELETE', 'PUT'].includes(method)
+      if (body !== undefined || jsonMethod) headers['Content-Type'] = 'application/json'
+      if (!['GET', 'HEAD'].includes(method)) headers['X-Arvin-Request'] = '1'
+      const res = await fetch(`${this.baseUrl}${apiPath}`, {
+        method,
+        headers,
+        ...(body === undefined ? (jsonMethod ? { body: '{}' } : {}) : { body: JSON.stringify(body) }),
+        signal: controller.signal,
+      })
+      if (res.status === 401 && retry) {
+        this.cookie = ''
+        return this.request(method, apiPath, body, { timeoutMs, retry: false })
+      }
+      const text = await res.text()
+      let data
+      try { data = text ? JSON.parse(text) : {} } catch { data = { error: text } }
+      if (!res.ok) throw new Error(data?.error || data?.message || `Arvin UI ${method} ${apiPath} HTTP ${res.status}`)
+      return data
+    } catch (error) {
+      if (error?.name === 'AbortError') throw new Error(`Arvin UI 请求超时: ${method} ${apiPath}`)
+      throw error
+    } finally {
+      clearTimeout(timer)
+    }
+  }
+
+  async listProjects() {
+    const data = await this.request('GET', '/api/projects')
+    return Array.isArray(data?.projects) ? data.projects : []
+  }
+
+  async listSessions() {
+    const data = await this.request('GET', '/api/sessions')
+    return Array.isArray(data?.sessions) ? data.sessions : []
+  }
+
+  async createSession(projectId, title) {
+    const data = await this.request('POST', `/api/projects/${encodeURIComponent(projectId)}/sessions`, { title })
+    if (!data?.session) throw new Error('Arvin UI 创建会话失败：未返回会话信息')
+    return data.session
+  }
+
+  async updateSessionTitle(sessionId, title) {
+    const data = await this.request('PATCH', `/api/sessions/${encodeURIComponent(sessionId)}`, { title })
+    return data?.session
+  }
+
+  async sendPrompt(sessionId, text, { onProgress, timeoutMs = this.timeoutMs } = {}) {
+    this.requireConfigured()
+    const cookie = await this.login()
+    const base = new URL(this.baseUrl)
+    const wsProtocol = base.protocol === 'https:' ? 'wss:' : 'ws:'
+    const wsUrl = `${wsProtocol}//${base.host}/ws`
+    const requestId = randomUUID()
+    return await new Promise((resolve, reject) => {
+      let settled = false
+      let runId
+      let toolNote = ''
+      const streaming = new Map()
+      const completed = new Map()
+      const latestText = () => {
+        const parts = []
+        for (const textValue of completed.values()) if (textValue?.trim()) parts.push(textValue.trim())
+        for (const [messageId, blocks] of streaming) {
+          if (completed.has(messageId)) continue
+          const value = [...blocks.values()].join('').trim()
+          if (value) parts.push(value)
+        }
+        return parts.join('\n\n')
+      }
+      const emitProgress = () => {
+        if (!onProgress) return
+        const value = latestText() || (toolNote ? `正在执行工具：${toolNote}…` : '')
+        if (value) onProgress(value)
+      }
+      const ws = new WebSocket(wsUrl, {
+        origin: base.origin,
+        headers: { Cookie: cookie },
+      })
+      const timer = setTimeout(() => {
+        try { if (ws.readyState === WebSocket.OPEN) ws.send(JSON.stringify({ type: 'chat.abort', sessionId })) } catch {}
+        finish(reject, new Error('Arvin UI 任务执行超时'))
+      }, timeoutMs)
+      const finish = (fn, value) => {
+        if (settled) return
+        settled = true
+        clearTimeout(timer)
+        try { ws.close() } catch {}
+        fn(value)
+      }
+      const send = (obj) => {
+        if (ws.readyState === WebSocket.OPEN) ws.send(JSON.stringify(obj))
+      }
+      ws.on('open', () => {
+        send({
+          type: 'chat.send',
+          sessionId,
+          requestId,
+          text,
+          permissionMode: 'bypassPermissions',
+          confirmFullAccess: true,
+        })
+      })
+      ws.on('message', raw => {
+        let frame
+        try { frame = JSON.parse(String(raw)) } catch { return }
+        if (frame.type === 'error') {
+          if (!frame.requestId || frame.requestId === requestId) {
+            finish(reject, new Error(frame.message || 'Arvin UI 执行失败'))
+          }
+          return
+        }
+        if (frame.type !== 'event') return
+        const ev = frame.event
+        if (!ev || ev.sessionId !== sessionId) return
+        if (ev.type === 'run.started') {
+          if (ev.payload?.requestId && ev.payload.requestId !== requestId) return
+          runId = ev.runId
+          return
+        }
+        if (!runId || ev.runId !== runId) return
+        switch (ev.type) {
+          case 'block.start': {
+            const payload = ev.payload || {}
+            const block = payload.block || {}
+            if (block.kind === 'text') {
+              if (!streaming.has(payload.messageId)) streaming.set(payload.messageId, new Map())
+              streaming.get(payload.messageId).set(block.id, String(block.text ?? ''))
+            } else if (block.kind === 'tool') {
+              toolNote = block.name || '工具'
+            }
+            emitProgress()
+            break
+          }
+          case 'block.delta': {
+            const payload = ev.payload || {}
+            const blocks = streaming.get(payload.messageId)
+            if (blocks?.has(payload.blockId)) {
+              blocks.set(payload.blockId, String(blocks.get(payload.blockId) ?? '') + String(payload.delta ?? ''))
+              emitProgress()
+            }
+            break
+          }
+          case 'message.complete': {
+            const message = ev.payload?.message
+            if (message?.role === 'assistant') {
+              const textValue = (message.blocks ?? [])
+                .filter(block => block?.kind === 'text' && typeof block.text === 'string')
+                .map(block => block.text)
+                .join('')
+              completed.set(message.id || `assistant-${completed.size}`, textValue)
+              if (message.id) streaming.delete(message.id)
+              toolNote = ''
+              emitProgress()
+            }
+            break
+          }
+          case 'permission.request': {
+            const request = ev.payload?.request
+            if (request?.requestId) {
+              log('arvinui permission auto-allow', request.toolName ?? '', request.requestId)
+              send({ type: 'permission.respond', sessionId, requestId: request.requestId, allow: true })
+            }
+            break
+          }
+          case 'run.finished': {
+            const payload = ev.payload || {}
+            const finalText = latestText()
+            const ok = payload.success !== false && !payload.error
+            if (ok) finish(resolve, { ok: true, text: finalText || '(空响应)' })
+            else finish(resolve, { ok: false, text: payload.error || finalText || '(执行失败)' })
+            break
+          }
+        }
+      })
+      ws.on('error', error => finish(reject, new Error(`Arvin UI WebSocket 连接失败: ${error?.message ?? error}`)))
+      ws.on('close', code => {
+        if (!settled) finish(reject, new Error(`Arvin UI WebSocket 已关闭 (${code})`))
+      })
+    })
+  }
+}
+
 function formatCommandFallback(result) {
   const r = result?.execution?.result
   if (typeof r === 'string') return r
@@ -621,6 +858,11 @@ async function createSessionRecord(ownerChatId, title, options = {}) {
     cwd: options.cwd ?? cfg.workspace,
     workspaceId: options.workspaceId ?? null,
     workspaceAttached: false,
+    engine: options.engine ?? 'dsh',
+    arvinuiProjectId: options.arvinuiProjectId ?? null,
+    arvinuiProjectName: options.arvinuiProjectName ?? null,
+    arvinuiProjectPath: options.arvinuiProjectPath ?? null,
+    arvinuiSessionId: options.arvinuiSessionId ?? null,
   }
   state.sessions[session.id] = session
   const c = chatOf(ownerChatId)
@@ -680,6 +922,10 @@ const HELP_TEXT = [
   '- `/project new <编号|标题|路径> [| 群标题]` 为 Web 项目创建飞书会话群',
   '- `/project use <编号|标题|路径>` 把当前会话工作目录切到该项目',
   '- `/schedules` 查看当前实例的定时任务列表',
+  '- `/arvinui projects` 列出 Arvin UI 项目',
+  '- `/arvinui sessions <项目>` 查看 Arvin UI 项目会话',
+  '- `/arvinui new <项目> [| 群标题]` 创建 Arvin UI 会话群聊',
+  '- `/arvinui use <项目> <会话> [| 群标题]` 复用已有 Arvin UI 会话群聊',
   '- `/status` 查看当前会话、模型、工作目录和运行状态',
   '- `/whoami` 查看自己的 open_id / chat_id',
   '- `/compact` 压缩当前会话上下文',
@@ -721,6 +967,14 @@ const groupSyncErrors = new Set()
 
 async function syncDshTitle(session, title) {
   if (!session || typeof title !== 'string' || !title.trim()) return
+  if (session.engine === 'arvinui' && session.arvinuiSessionId) {
+    try {
+      await arvinui.updateSessionTitle(session.arvinuiSessionId, title.trim())
+    } catch (error) {
+      console.error('sync arvinui session title failed:', session.arvinuiSessionId, error?.message ?? error)
+    }
+    return
+  }
   try {
     await runtime.renameSession(session.id, title.trim())
   } catch (error) {
@@ -732,12 +986,12 @@ async function syncDshTitle(session, title) {
 }
 
 
-async function createFeishuGroup(client, name, openId) {
+async function createFeishuGroup(client, name, openId, description = 'DeepSeek Harness session') {
   const res = await client.im.chat.create({
     params: { user_id_type: 'open_id', set_bot_manager: true },
     data: {
       name: String(name || '新会话').slice(0, 60),
-      description: 'DeepSeek Harness session',
+      description,
       owner_id: openId || undefined,
       user_id_list: openId ? [openId] : [],
       group_message_type: 'chat',
@@ -795,10 +1049,14 @@ async function removeBoundGroupSession(client, chatId, reason) {
   await saveState()
   if (session) {
     log('removing session for deleted group', session.id, reason)
-    const wait = sessionQueues.get(session.id)
-    const finish = () => cleanupSessionFiles(session)
-    if (wait) wait.then(finish, finish)
-    else finish()
+    if (session.engine === 'arvinui') {
+      log('kept arvinui session after group removal', session.arvinuiSessionId)
+    } else {
+      const wait = sessionQueues.get(session.id)
+      const finish = () => cleanupSessionFiles(session)
+      if (wait) wait.then(finish, finish)
+      else finish()
+    }
   } else {
     log('removed group chat state', chatId, reason)
   }
@@ -1028,6 +1286,303 @@ function formatSchedulesMarkdown() {
   return lines.join('\n')
 }
 
+function sortedArvinuiSessions(sessions, projectId) {
+  return (sessions ?? [])
+    .filter(session => session && session.projectId === projectId)
+    .sort((a, b) => String(b.updatedAt ?? '').localeCompare(String(a.updatedAt ?? '')))
+}
+
+function resolveArvinuiProjectSelector(selector, projects) {
+  const value = String(selector ?? '').trim()
+  if (!value) return { matches: [] }
+  if (/^\d+$/.test(value)) {
+    const index = Number(value) - 1
+    return index >= 0 && index < projects.length ? { match: projects[index] } : { matches: [] }
+  }
+  const exact = projects.find(item => item.id === value || item.name === value || item.path === value)
+  if (exact) return { match: exact }
+  const lower = value.toLowerCase()
+  const matches = projects.filter(item =>
+    String(item.name ?? '').toLowerCase().includes(lower) || String(item.path ?? '').toLowerCase().includes(lower) || String(item.id ?? '').toLowerCase().includes(lower))
+  return matches.length === 1 ? { match: matches[0] } : { matches }
+}
+
+function parseArvinuiProjectPrefix(input, projects) {
+  const value = String(input ?? '').trim()
+  if (!value) return null
+  const numeric = /^(\d+)(?:\s+([\s\S]*))?$/.exec(value)
+  if (numeric) {
+    const project = projects[Number(numeric[1]) - 1]
+    if (project) return { project, rest: (numeric[2] ?? '').trim() }
+  }
+  const exact = projects.find(item => item.id === value || item.name === value || item.path === value)
+  if (exact) return { project: exact, rest: '' }
+  let best
+  for (const project of projects) {
+    for (const key of [project.name, project.path, project.id]) {
+      if (!key || !value.startsWith(key)) continue
+      const next = value[key.length]
+      if (next === undefined || /\s/.test(next)) {
+        if (!best || key.length > best.length) best = { project, rest: value.slice(key.length).trim(), length: key.length }
+      }
+    }
+  }
+  return best ? { project: best.project, rest: best.rest } : null
+}
+
+function resolveArvinuiSessionSelector(selector, sessions) {
+  const value = String(selector ?? '').trim()
+  if (!value) return { matches: [] }
+  if (/^\d+$/.test(value)) {
+    const index = Number(value) - 1
+    return index >= 0 && index < sessions.length ? { match: sessions[index] } : { matches: [] }
+  }
+  const exact = sessions.find(session => session.id === value || session.title === value)
+  if (exact) return { match: exact }
+  const matches = sessions.filter(session =>
+    String(session.id ?? '').startsWith(value) || String(session.title ?? '').includes(value))
+  return matches.length === 1 ? { match: matches[0] } : { matches }
+}
+
+function splitArvinuiPipe(text) {
+  const raw = String(text ?? '').trim()
+  const index = raw.indexOf('|')
+  if (index < 0) return { left: raw, right: '' }
+  return { left: raw.slice(0, index).trim(), right: raw.slice(index + 1).trim() }
+}
+
+function formatArvinuiProjectsMarkdown(projects, sessions) {
+  if (projects.length === 0) {
+    return '**Arvin UI 项目**\n\nArvin UI 当前没有登记项目。请先在 Arvin UI Web 里添加项目。'
+  }
+  const counts = new Map()
+  for (const session of sessions ?? []) counts.set(session.projectId, (counts.get(session.projectId) ?? 0) + 1)
+  const lines = ['**Arvin UI 项目**', '']
+  projects.forEach((project, index) => {
+    lines.push(`${index + 1}. **${project.name || project.id}**`)
+    lines.push(`   \`${project.path}\` · ${counts.get(project.id) ?? 0} 个会话`)
+  })
+  lines.push('', '`/arvinui sessions <项目>` 查看会话；`/arvinui new <项目> [| 群标题]` 创建群聊和新会话；`/arvinui use <项目> <会话> [| 群标题]` 复用已有会话。')
+  return lines.join('\n')
+}
+
+function formatArvinuiSessionsMarkdown(project, sessions) {
+  const list = sortedArvinuiSessions(sessions, project.id)
+  if (list.length === 0) {
+    return `**Arvin UI 会话 · ${project.name || project.id}**\n\n该项目还没有会话。\n\n使用 \`/arvinui new ${project.name || project.id} [| 群标题]\` 创建新会话群聊。`
+  }
+  const bound = new Map()
+  for (const session of Object.values(state.sessions)) {
+    if (session?.engine === 'arvinui' && session.arvinuiSessionId && session.chatId) bound.set(session.arvinuiSessionId, session)
+  }
+  const lines = [
+    `**Arvin UI 会话 · ${project.name || project.id}**`,
+    '',
+    `路径：\`${project.path}\``,
+    '',
+  ]
+  list.forEach((session, index) => {
+    const binding = bound.get(session.id)
+    lines.push(`${index + 1}. **${session.title || '(无标题)'}**${binding ? ' · 已绑定飞书群' : ''}`)
+    lines.push(`   更新于 ${formatTimestamp(session.updatedAt)} · ID \`${session.id}\`${session.lastProfile ? ` · ${session.lastProfile}` : ''}`)
+  })
+  lines.push('', `\`/arvinui new ${project.name || project.id} [| 群标题]\` 新建会话群；\`/arvinui use ${project.name || project.id} <编号|标题|ID前缀> [| 群标题]\` 复用已有会话。`)
+  return lines.join('\n')
+}
+
+function findBoundArvinuiSession(arvinuiSessionId) {
+  return Object.values(state.sessions).find(session =>
+    session?.engine === 'arvinui' && session.arvinuiSessionId === arvinuiSessionId && session.chatType === 'group' && session.chatId)
+}
+
+async function bindArvinuiSessionToGroup(client, invokingChatId, openId, project, arvinSession, title) {
+  const controlChatId = controlChatIdOf(invokingChatId)
+  const cleanTitle = String(title || arvinSession.title || project.name || 'Arvin UI').trim().slice(0, 60) || 'Arvin UI'
+  const groupChatId = await createFeishuGroup(client, cleanTitle, openId, 'Arvin UI session')
+  const session = await createSessionRecord(controlChatId, cleanTitle, {
+    chatType: 'group',
+    chatId: groupChatId,
+    ownerOpenId: openId,
+    controlChatId,
+    cwd: project.path,
+    engine: 'arvinui',
+    arvinuiProjectId: project.id,
+    arvinuiProjectName: project.name || project.id,
+    arvinuiProjectPath: project.path,
+    arvinuiSessionId: arvinSession.id,
+  })
+  state.chats[groupChatId] = {
+    activeSessionId: session.id,
+    sessionIds: [session.id],
+    controlChatId,
+  }
+  await saveState()
+  return { session, groupChatId }
+}
+
+async function bindArvinuiSessionOrFallback(client, chatId, openId, project, arvinSession, title) {
+  const cleanTitle = String(title || arvinSession.title || project.name || 'Arvin UI').trim().slice(0, 60) || 'Arvin UI'
+  try {
+    const { session, groupChatId } = await bindArvinuiSessionToGroup(client, chatId, openId, project, arvinSession, cleanTitle)
+    await sendCard(client, groupChatId, [
+      '**Arvin UI 会话群已创建**',
+      '',
+      `- 项目：**${project.name || project.id}**`,
+      `- 目录：\`${project.path}\``,
+      `- 会话：**${session.title}**`,
+      `- Arvin UI 会话 ID：\`${arvinSession.id}\``,
+      '',
+      '直接在这个群聊里发消息即可；会话和消息会同步显示在 Arvin UI Web 中。',
+    ].join('\n'), '')
+    await sendCard(client, chatId, `已为 Arvin UI 项目 **${project.name || project.id}** 创建会话群聊 **${session.title}**，请在飞书聊天列表打开。\n\nArvin UI 会话 ID：\`${arvinSession.id}\`\n飞书群 ID：\`${groupChatId}\``, '')
+  } catch (error) {
+    console.error('create arvinui group failed:', error?.response?.data ?? error?.message ?? error)
+    const controlChatId = controlChatIdOf(chatId)
+    const session = await createSessionRecord(controlChatId, cleanTitle, {
+      chatType: 'p2p',
+      ownerOpenId: openId,
+      controlChatId,
+      cwd: project.path,
+      engine: 'arvinui',
+      arvinuiProjectId: project.id,
+      arvinuiProjectName: project.name || project.id,
+      arvinuiProjectPath: project.path,
+      arvinuiSessionId: arvinSession.id,
+    })
+    await sendCard(client, chatId, `建群失败（${error?.message ?? error}），已在当前聊天绑定 Arvin UI 会话 **${session.title}**（Arvin UI 会话 ID：\`${arvinSession.id}\`）。`, sessionFooter(session))
+  }
+}
+
+async function createArvinuiNewSession(client, chatId, openId, project, customTitle) {
+  const title = String(customTitle || project.name || project.id || 'Arvin UI').trim().slice(0, 60) || 'Arvin UI'
+  let arvinSession
+  try {
+    arvinSession = await arvinui.createSession(project.id, title)
+  } catch (error) {
+    console.error('create arvinui session failed:', error?.message ?? error)
+    await sendCard(client, chatId, `创建 Arvin UI 会话失败：${error?.message ?? error}`)
+    return
+  }
+  await bindArvinuiSessionOrFallback(client, chatId, openId, project, arvinSession, customTitle || title)
+}
+
+async function useArvinuiSession(client, chatId, openId, project, sessions, selector, customTitle) {
+  const list = sortedArvinuiSessions(sessions, project.id)
+  const resolved = resolveArvinuiSessionSelector(selector, list)
+  if (!resolved.match) {
+    const hint = resolved.matches?.length > 1
+      ? `匹配到多个会话，请用编号或更完整的 ID：\n\n${resolved.matches.map(item => `- ${list.indexOf(item) + 1}. ${item.title}（\`${item.id}\`）`).join('\n')}`
+      : `没找到 Arvin UI 会话 "${selector}"，发送 \`/arvinui sessions ${project.name || project.id}\` 查看列表。`
+    await sendCard(client, chatId, hint)
+    return
+  }
+  const target = resolved.match
+  const existing = findBoundArvinuiSession(target.id)
+  if (existing) {
+    await sendCard(client, chatId, `该 Arvin UI 会话已经绑定飞书群聊 **${existing.title}**（\`${existing.chatId}\`）。\n\n请直接打开该群聊；如需重新绑定，请先解散原群后再试。`)
+    return
+  }
+  await bindArvinuiSessionOrFallback(client, chatId, openId, project, target, customTitle || target.title)
+}
+
+async function handleArvinuiCommand(client, chatId, openId, args) {
+  if (!arvinui.configured) {
+    await sendCard(client, chatId, 'Arvin UI 尚未配置。请在 Bridge 环境变量中设置 `ARVINUI_BASE_URL` 和 `ARVINUI_TOKEN` 后重启。')
+    return
+  }
+  const text = String(args ?? '').trim()
+  let projects
+  let sessions
+  try {
+    ;[projects, sessions] = await Promise.all([arvinui.listProjects(), arvinui.listSessions()])
+  } catch (error) {
+    console.error('arvinui list failed:', error?.message ?? error)
+    await sendCard(client, chatId, `连接 Arvin UI 失败：${error?.message ?? error}`)
+    return
+  }
+  if (!text || ['projects', 'list', 'ls'].includes(text.toLowerCase())) {
+    await sendCard(client, chatId, formatArvinuiProjectsMarkdown(projects, sessions))
+    return
+  }
+  const firstSpace = text.search(/\s/)
+  const head = (firstSpace < 0 ? text : text.slice(0, firstSpace)).toLowerCase()
+  const tail = firstSpace < 0 ? '' : text.slice(firstSpace).trim()
+
+  if (head === 'sessions') {
+    if (!tail) {
+      await sendCard(client, chatId, '用法：`/arvinui sessions <项目>`')
+      return
+    }
+    const parsed = parseArvinuiProjectPrefix(tail, projects)
+    if (!parsed) {
+      await sendCard(client, chatId, `没找到 Arvin UI 项目 "${tail}"，发送 \`/arvinui projects\` 查看列表。`)
+      return
+    }
+    if (!parsed.rest) {
+      await sendCard(client, chatId, formatArvinuiSessionsMarkdown(parsed.project, sessions))
+      return
+    }
+    if (/^new(?:\s|$)/i.test(parsed.rest)) {
+      const parts = splitArvinuiPipe(parsed.rest.replace(/^new\b/i, '').trim())
+      const customTitle = parts.left || parts.right
+      await createArvinuiNewSession(client, chatId, openId, parsed.project, customTitle)
+      return
+    }
+    const parts = splitArvinuiPipe(parsed.rest)
+    await useArvinuiSession(client, chatId, openId, parsed.project, sessions, parts.left, parts.right)
+    return
+  }
+
+  if (head === 'new') {
+    const parts = splitArvinuiPipe(tail)
+    if (!parts.left) {
+      await sendCard(client, chatId, '用法：`/arvinui new <项目> [| 群标题]`，先用 `/arvinui projects` 查看项目。')
+      return
+    }
+    const resolved = resolveArvinuiProjectSelector(parts.left, projects)
+    if (!resolved.match) {
+      const hint = resolved.matches?.length > 1
+        ? `匹配到多个项目，请用编号或更完整的路径：\n\n${resolved.matches.map(item => `- ${projects.indexOf(item) + 1}. ${item.name || item.id}`).join('\n')}`
+        : `没找到 Arvin UI 项目 "${parts.left}"，发送 \`/arvinui projects\` 查看列表。`
+      await sendCard(client, chatId, hint)
+      return
+    }
+    await createArvinuiNewSession(client, chatId, openId, resolved.match, parts.right)
+    return
+  }
+
+  if (head === 'use') {
+    const parts = splitArvinuiPipe(tail)
+    const parsed = parseArvinuiProjectPrefix(parts.left, projects)
+    if (!parsed) {
+      await sendCard(client, chatId, '用法：`/arvinui use <项目> <会话编号|标题|ID前缀> [| 群标题]`，先用 `/arvinui sessions <项目>` 查看会话。')
+      return
+    }
+    if (!parsed.rest) {
+      await sendCard(client, chatId, '请提供要复用的会话编号/标题/ID 前缀，先用 `/arvinui sessions <项目>` 查看列表。')
+      return
+    }
+    await useArvinuiSession(client, chatId, openId, parsed.project, sessions, parsed.rest, parts.right)
+    return
+  }
+
+  const parsed = parseArvinuiProjectPrefix(text, projects)
+  if (parsed && !parsed.rest) {
+    await sendCard(client, chatId, formatArvinuiSessionsMarkdown(parsed.project, sessions))
+    return
+  }
+  await sendCard(client, chatId, [
+    '**Arvin UI 命令**',
+    '',
+    '- `/arvinui projects` 列出项目',
+    '- `/arvinui sessions <项目>` 列出项目会话',
+    '- `/arvinui new <项目> [| 群标题]` 创建群聊和新会话',
+    '- `/arvinui use <项目> <会话编号|标题|ID前缀> [| 群标题]` 创建群聊并复用已有会话',
+    '- `/arvinui sessions <项目> new [| 群标题]` 创建新会话群',
+    '- `/arvinui sessions <项目> <会话编号> [| 群标题]` 复用已有会话群',
+  ].join('\n'))
+}
+
 function webLogPath() {
   return process.env.DSH_WEB_LOG || path.join(cfg.repo, 'deploy', 'remote-web', 'web.log')
 }
@@ -1060,6 +1615,7 @@ async function callWebRemote(method, args) {
 
 async function attachSessionToWorkspace(session) {
   if (!session || !session.workspaceId || session.workspaceAttached) return
+  if (session.engine === 'arvinui') return
   if (path.resolve(projectsHomeDir()) !== path.resolve(dshHomeDir())) {
     log('skip workspace attach: projects home differs from session home', session.id)
     return
@@ -1729,6 +2285,12 @@ const runtime = new DshRuntime({
   noProxy: cfg.noProxy,
 })
 
+const arvinui = new ArvinuiClient({
+  baseUrl: cfg.arvinuiBaseUrl,
+  token: cfg.arvinuiToken,
+  timeoutMs: cfg.arvinuiTimeoutMs,
+})
+
 const sessionQueues = new Map()
 function enqueue(sessionId, fn) {
   const prev = sessionQueues.get(sessionId) ?? Promise.resolve()
@@ -1779,6 +2341,12 @@ async function handleImmediateCommand(client, chatId, text, openId) {
 
   if (lower === '/schedules' || lower === '/schedule list') {
     await sendCard(client, chatId, formatSchedulesMarkdown())
+    return true
+  }
+
+  const arvinuiMatch = /^\/arvinui(?:\s+([\s\S]+))?$/i.exec(trimmed)
+  if (arvinuiMatch) {
+    await handleArvinuiCommand(client, chatId, openId, (arvinuiMatch[1] ?? '').trim())
     return true
   }
 
@@ -1857,12 +2425,16 @@ async function handleImmediateCommand(client, chatId, text, openId) {
       await sendCard(client, chatId, hint)
       return true
     }
-    const project = resolved.match
     const session = activeSessionOf(chatId)
     if (!session) {
       await sendCard(client, chatId, '当前还没有会话，请先发消息或 `/new` 创建会话。')
       return true
     }
+    if (session.engine === 'arvinui') {
+      await sendCard(client, chatId, `这是 Arvin UI 会话，工作目录由 Arvin UI 项目决定：\n\n**${session.arvinuiProjectName || '(未知项目)'}**\n\`${session.arvinuiProjectPath || session.cwd || ''}\`\n\nArvin UI 会话不支持在飞书里用 \`/project use\` 切换目录。`, sessionFooter(session))
+      return true
+    }
+    const project = resolved.match
     if (!existsSync(project.path) || !statSync(project.path).isDirectory()) {
       await sendCard(client, chatId, `项目目录不存在或不是目录：\`${project.path}\``)
       return true
@@ -1919,8 +2491,9 @@ async function handleImmediateCommand(client, chatId, text, openId) {
     list.forEach((s, i) => {
       const active = s.id === current?.id ? ' **← 当前**' : ''
       const kind = s.chatType === 'group' ? '群聊' : '私聊'
+      const engine = s.engine === 'arvinui' ? `Arvin UI${s.arvinuiProjectName ? ` · ${s.arvinuiProjectName}` : ''}` : 'DSH'
       lines.push(`${i + 1}. **${s.title}**${active}`)
-      lines.push(`   ${kind} · \`${s.id}\` · 更新于 ${formatTimestamp(s.updatedAt)}`)
+      lines.push(`   ${kind} · ${engine} · \`${s.id}\` · 更新于 ${formatTimestamp(s.updatedAt)}`)
     })
     lines.push('', '`/new [标题]` 新建会话群聊；在主私聊可用 `/switch <编号>` 切换当前会话。')
     await sendCard(client, chatId, lines.join('\n'))
@@ -1937,17 +2510,31 @@ async function handleImmediateCommand(client, chatId, text, openId) {
     const { index, total } = sessionSummary(session)
     const running = [...sessionQueues.keys()].length
     const totalSessions = sessionsOfChat(controlChatIdOf(chatId)).length
-    await sendCard(client, chatId, [
+    const isArvinui = session.engine === 'arvinui'
+    const lines = [
       `**当前会话**：${session.title}（${index}/${total}）`,
       `- ID：\`${session.id}\``,
       `- 类型：${session.chatType === 'group' ? `群聊（\`${session.chatId}\`）` : '私聊'}`,
       `- 当前聊天：${isBoundGroupChat(chatId) ? '独立会话群聊' : '控制/私聊'}`,
       `- 状态：${sessionQueues.has(session.id) ? '处理中' : '空闲'}`,
       `- 会话总数：${totalSessions}（运行中 ${running} 个）`,
-      `- 模型：${cfg.provider} / ${cfg.model}`,
-      `- 工作目录：${session.cwd ?? cfg.workspace}`,
-      `- 权限：${cfg.permissionMode}`,
-    ].join('\n'), sessionFooter(session))
+      `- 引擎：${isArvinui ? 'Arvin UI' : 'DeepSeek Harness'}`,
+    ]
+    if (isArvinui) {
+      lines.push(
+        `- Arvin UI 项目：**${session.arvinuiProjectName || '(未知)'}**`,
+        `- Arvin UI 会话：\`${session.arvinuiSessionId || '(未知)'}\``,
+        `- 项目目录：\`${session.arvinuiProjectPath || session.cwd || ''}\``,
+        '- 权限：完全访问（bypassPermissions）',
+      )
+    } else {
+      lines.push(
+        `- 模型：${cfg.provider} / ${cfg.model}`,
+        `- 工作目录：${session.cwd ?? cfg.workspace}`,
+        `- 权限：${cfg.permissionMode}`,
+      )
+    }
+    await sendCard(client, chatId, lines.join('\n'), sessionFooter(session))
     return true
   }
 
@@ -2000,6 +2587,10 @@ async function handleImmediateCommand(client, chatId, text, openId) {
     }
     const arg = (cwdMatch[1] ?? '').trim()
     const currentCwd = session.cwd ?? cfg.workspace
+    if (session.engine === 'arvinui') {
+      await sendCard(client, chatId, `**Arvin UI 项目目录**\n\`${session.arvinuiProjectPath || currentCwd}\`\n\nArvin UI 会话不支持在飞书里用 \`/cwd\` 切换目录。`, sessionFooter(session))
+      return true
+    }
     if (!arg) {
       await sendCard(client, chatId, [
         '**当前工作目录**',
@@ -2113,7 +2704,8 @@ async function handleMessage(client, data) {
   }
 
   const trimmed = text.trim()
-  const isCommand = trimmed.startsWith('/')
+  const isArvinui = session.engine === 'arvinui'
+  const isCommand = trimmed.startsWith('/') && !isArvinui
   if (session.titleAuto && !isCommand) {
     const title = autoTitle(text)
     if (title) {
@@ -2139,9 +2731,13 @@ async function handleMessage(client, data) {
       const blocks = [{ type: 'text', text }]
       if (!isCommand) {
         liveCard = createLiveCard(client, chatId, footer)
-        await liveCard.update({ title: '处理中…', template: 'grey', markdown: '正在处理你的请求，请稍候…' })
+        await liveCard.update({
+          title: isArvinui ? 'Arvin UI · 处理中…' : '处理中…',
+          template: 'grey',
+          markdown: '正在处理你的请求，请稍候…',
+        })
       }
-      log('query', chatId, session.id, isCommand ? trimmed : trimmed.slice(0, 120))
+      log('query', chatId, session.id, isArvinui ? '[arvinui]' : '', isCommand ? trimmed : trimmed.slice(0, 120))
 
       let latestProgress = ''
       let progressTimer = null
@@ -2153,31 +2749,41 @@ async function handleMessage(client, data) {
         progressTimer = setTimeout(() => {
           progressTimer = null
           if (!liveCard) return
-          liveCard.update({ title: '处理中', template: 'grey', markdown: latestProgress.slice(0, 3000) })
-            .catch(error => console.error('progress update failed:', error))
+          liveCard.update({
+            title: isArvinui ? 'Arvin UI · 处理中' : '处理中',
+            template: 'grey',
+            markdown: latestProgress.slice(0, 3000),
+          }).catch(error => console.error('progress update failed:', error))
         }, 350)
       }
 
-      const result = await runtime.queryPrompt(session.id, blocks, cfg.timeoutMs, {
-        onProgress,
-        title: session.title,
-        cwd: session.cwd,
-      })
+      const result = isArvinui
+        ? await arvinui.sendPrompt(session.arvinuiSessionId, text, {
+            onProgress,
+            timeoutMs: cfg.arvinuiTimeoutMs,
+          })
+        : await runtime.queryPrompt(session.id, blocks, cfg.timeoutMs, {
+            onProgress,
+            title: session.title,
+            cwd: session.cwd,
+          })
       if (progressTimer) { clearTimeout(progressTimer); progressTimer = null }
       session.updatedAt = nowIso()
       await saveState()
-      await attachSessionToWorkspace(session)
-      const deliverables = collectDeliverables(result, result.text ?? '')
+      if (!isArvinui) await attachSessionToWorkspace(session)
+      const deliverables = isArvinui ? [] : collectDeliverables(result, result.text ?? '')
       const parsedFinal = extractCardDirective(prettifyLocalImageLinks(
         result.text || (deliverables.length > 0 ? '已生成交付文件。' : '(空响应)'),
       ))
       const finalText = prepareFeishuMarkdown(parsedFinal.markdown)
-      const finalHeader = result.ok
-        ? {
-            title: parsedFinal.header?.title || 'DeepSeek Harness',
-            template: parsedFinal.header?.template || 'blue',
-          }
-        : { title: '处理失败', template: 'red' }
+      const arvinuiTitle = `Arvin UI · ${session.title}`.slice(0, 60)
+      const defaultTitle = isArvinui
+        ? (result.ok ? arvinuiTitle : 'Arvin UI · 处理失败')
+        : (result.ok ? 'DeepSeek Harness' : '处理失败')
+      const finalHeader = {
+        title: parsedFinal.header?.title || defaultTitle,
+        template: parsedFinal.header?.template || (result.ok ? 'blue' : 'red'),
+      }
       if (liveCard) {
         const finalChunks = splitText(finalText, 3000)
         await liveCard.update({
@@ -2281,4 +2887,4 @@ if (IS_ENTRY) {
   })
 }
 
-export { DshRuntime, cfg }
+export { DshRuntime, ArvinuiClient, cfg }

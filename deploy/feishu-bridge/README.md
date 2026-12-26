@@ -91,10 +91,29 @@ Create a Feishu **self-built app**:
 | `/project new <n\|title\|path> [\| group title]` | Create a project group chat |
 | `/project use <n\|title\|path>` | Switch current session working directory to a project |
 | `/schedules` | List scheduled tasks for this instance |
+| `/arvinui projects` | List projects from a remote Arvin UI instance |
+| `/arvinui sessions <project>` | List sessions in an Arvin UI project |
+| `/arvinui new <project> [\| group title]` | Create a Feishu group bound to a new Arvin UI session |
+| `/arvinui use <project> <session> [\| group title]` | Create a Feishu group bound to an existing Arvin UI session |
 | `/status` | Show current session, model, cwd, runtime state |
 | `/whoami` | Show sender open_id and chat_id |
 | `/compact` | Forward context compaction to DSH |
 | `/help` | Show help |
+
+## Arvin UI integration
+
+When `ARVINUI_BASE_URL` and `ARVINUI_TOKEN` are configured, the bridge can delegate Feishu conversations to an existing Arvin UI instance (Claude Code / Codex / Antigravity web UI) over its HTTP + WebSocket API:
+
+- `/arvinui projects` lists projects;
+- `/arvinui sessions <project>` lists sessions and supports `new` / session-number shortcuts;
+- `/arvinui new <project>` creates an Arvin UI session and a bound Feishu group;
+- `/arvinui use <project> <session>` reuses an existing Arvin UI session in a new bound Feishu group;
+- messages in the bound group are sent via Arvin UI `/ws` `chat.send` using `bypassPermissions` (session creation and messages also appear in Arvin UI Web);
+- group removal only removes the bridge mapping and keeps the Arvin UI session;
+- first version forwards text/links only (no Feishu attachments to Arvin UI);
+- if an Arvin UI session is already bound to a Feishu group, `/arvinui use` returns the existing group instead of creating a duplicate.
+
+The Arvin UI token is a powerful credential. Keep it only in untracked `.env` files with mode 600 and never commit it.
 
 ## Multiple app instances
 
