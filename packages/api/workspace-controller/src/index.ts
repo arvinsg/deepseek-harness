@@ -11,6 +11,7 @@ import { WorkspaceFeed, workspaceView } from './feed.ts'
 import { defaultWorkspaceDirectory, validateDocumentsDirectory } from './default-directory.ts'
 import type {
   WorkspaceArchiveSessionRequest,
+  WorkspaceAttachSessionRequest,
   WorkspaceArchiveValue,
   WorkspaceArchiveAllSessionsRequest,
   WorkspaceArchiveAllSessionsValue,
@@ -118,6 +119,11 @@ export class WorkspaceController extends TypertRemoteService {
    * @param request - Workspace identity and proposed title.
    * @returns the updated Workspace projection.
    */
+  @Remote('attachSession')
+  attachSession(request: WorkspaceAttachSessionRequest): Promise<WorkspaceValue> {
+    return this.commands.attachSession(request)
+  }
+
   @Remote('rename')
   rename(request: WorkspaceRenameRequest): Promise<WorkspaceValue> {
     return this.commands.rename(request)

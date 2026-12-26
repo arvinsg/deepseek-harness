@@ -1,0 +1,10 @@
+{
+  "name": "dsh-feishu-bridge",
+  "private": true,
+  "type": "module",
+  "dependencies": {
+    "@larksuiteoapi/node-sdk": "latest",
+    "axios": "^1.23.0",
+    "https-proxy-agent": "^9.1.0"
+  }
+}

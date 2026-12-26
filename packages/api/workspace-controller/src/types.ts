@@ -84,7 +84,13 @@ export interface WorkspaceCreateValue {
   readonly created: boolean
 }
 
-/** Workspace title mutation. */
+/** Attach one existing Session whose recorded cwd matches the Workspace. */
+export interface WorkspaceAttachSessionRequest {
+  readonly workspaceId: WorkspaceId
+  readonly sessionId: SessionId
+}
+
+/** Rename one Workspace. */
 export interface WorkspaceRenameRequest {
   readonly workspaceId: WorkspaceId
   readonly title: string

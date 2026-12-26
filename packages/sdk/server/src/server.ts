@@ -17,7 +17,7 @@ import { brandString } from '@deepseek-ai/dsh-brand'
 import type { Agent, AgentHandle } from '@deepseek-ai/dsh-agent'
 import { admitEncodedImages, type EncodedImageAttachment, type ImageAttachmentRef } from '@deepseek-ai/dsh-attachment'
 import { createUserMessage, type ReasoningEffortId, type ContentBlock, type LlmRuntime } from '@deepseek-ai/dsh-llm'
-import type { SessionId, SessionLogOffset } from '@deepseek-ai/dsh-session'
+import type { Session, SessionId, SessionLogOffset } from '@deepseek-ai/dsh-session'
 import { canonicalClientTimeZone } from '@deepseek-ai/dsh-util-time'
 import { WorkingDirectoryError } from '@deepseek-ai/dsh-working-directory'
 import type { WorkingDirectoryService } from '@deepseek-ai/dsh-working-directory'
@@ -56,6 +56,10 @@ declare module '@deepseek-ai/dsh-llm' {
     /** SDK prompt with its canonical user time zone, when one was reported or sampled. */
     'sdk-user': { kind: 'user'; clientTimeZone?: string }
   }
+}
+
+interface SessionTitleLike {
+  rename(session: Session, title: string): { readonly title: string; readonly eventSeq: number }
 }
 
 interface SessionRecord {
@@ -362,8 +366,11 @@ export class HarnessSdkJsonRpcServer {
    */
   async prompt(params: SessionPromptParams): Promise<SessionPromptResult> {
     if (!this.initialized) throw new Error('SDK server is not initialized')
+    if (params.cwd !== undefined && (typeof params.cwd !== 'string' || params.cwd.length === 0)) {
+      throw new TypeError('session/prompt cwd must be a non-empty string')
+    }
     const clientTimeZone = promptTimeZone(params.timeZone)
-    const rec = await this.getOrCreateSession(params.sessionId)
+    const rec = await this.getOrCreateSession(params.sessionId, params.cwd)
     this.lifetime.signal.throwIfAborted()
     // An agent-loop-only reload disposes the loop's agents while this record
     // survives; a retained agent accepts followup() silently, so validate the
@@ -398,7 +405,7 @@ export class HarnessSdkJsonRpcServer {
     if (text?.text.trim().startsWith('/')) {
       const commands = this.ctx.get('commands')
       if (commands !== undefined) {
-        const rec = await this.getOrCreateSession(params.sessionId)
+        const rec = await this.getOrCreateSession(params.sessionId, params.cwd)
         this.lifetime.signal.throwIfAborted()
         this.assertLiveAgent(rec, params.sessionId)
         const line = queryCommand(text.text, commands.list(rec.handle.agent))
@@ -433,6 +440,7 @@ export class HarnessSdkJsonRpcServer {
       sessionId: params.sessionId,
       contentBlocks: params.contentBlocks,
       ...params.timeZone === undefined ? {} : { timeZone: params.timeZone },
+      ...params.cwd === undefined ? {} : { cwd: params.cwd },
     })
     return { kind: 'prompt', ...receipt }
   }
@@ -655,15 +663,19 @@ export class HarnessSdkJsonRpcServer {
         return this.prompt(params as unknown as SessionPromptParams)
       case 'session/query': {
         if (typeof params?.sessionId !== 'string' || params.sessionId.length === 0
-          || Object.keys(params).some(key => key !== 'sessionId' && key !== 'contentBlocks' && key !== 'timeZone')) {
-          throw new TypeError('session/query requires a non-empty sessionId and contentBlocks, with an optional timeZone')
+          || Object.keys(params).some(key => !['sessionId', 'contentBlocks', 'timeZone', 'cwd'].includes(key))) {
+          throw new TypeError('session/query requires a non-empty sessionId and contentBlocks, with optional timeZone and cwd')
         }
         if (params.timeZone !== undefined && typeof params.timeZone !== 'string') {
           throw new TypeError('session/query timeZone must be a string')
         }
+        if (params.cwd !== undefined && (typeof params.cwd !== 'string' || params.cwd.length === 0)) {
+          throw new TypeError('session/query cwd must be a non-empty string')
+        }
         return this.query({
           sessionId: brandString<SessionId>(params.sessionId), contentBlocks: queryContent(params.contentBlocks),
           ...params.timeZone === undefined ? {} : { timeZone: params.timeZone },
+          ...params.cwd === undefined ? {} : { cwd: params.cwd },
         })
       }
       case 'session/resume': {
@@ -679,6 +691,17 @@ export class HarnessSdkJsonRpcServer {
           throw new TypeError('session/resume permissionMode must be a non-empty string')
         }
         return this.resume({ sessionId, ...permissionMode === undefined ? {} : { permissionMode } })
+      }
+      case 'session/rename': {
+        if (typeof params?.sessionId !== 'string' || params.sessionId.length === 0) {
+          throw new TypeError('session/rename requires a non-empty sessionId')
+        }
+        if (typeof params?.title !== 'string') throw new TypeError('session/rename requires a title string')
+        const unknownKey = Object.keys(params).find(key => key !== 'sessionId' && key !== 'title')
+        if (unknownKey !== undefined) {
+          throw new TypeError(`unknown session/rename parameter ${JSON.stringify(unknownKey)}; expected sessionId and title`)
+        }
+        return this.renameSession({ sessionId: brandString<SessionId>(params.sessionId), title: params.title })
       }
       case 'session/wait': {
         const sessionId = params?.sessionId
@@ -703,18 +726,35 @@ export class HarnessSdkJsonRpcServer {
     }
   }
 
-  private async getOrCreateSession(sessionId: string): Promise<SessionRecord> {
+  async renameSession(params: { sessionId: SessionId; title: string }): Promise<{ title: string; seq: number }> {
+    if (!this.initialized) throw new Error('SDK server is not initialized')
+    let record = this.sessions.get(params.sessionId)
+    if (record === undefined) {
+      const persisted = await this.ctx.get('sessionPersistence')?.stat(params.sessionId)
+      if (persisted !== undefined) {
+        await this.resume({ sessionId: params.sessionId })
+        record = this.sessions.get(params.sessionId)
+      }
+    }
+    if (record === undefined) throw new Error(`session "${params.sessionId}" is not open`)
+    const titles = (this.ctx as unknown as { get(name: string): SessionTitleLike | undefined }).get('sessionTitle')
+    if (titles === undefined) throw new Error('session/rename requires the session-title service')
+    const snapshot = titles.rename(record.handle.agent.session, params.title)
+    return { title: snapshot.title, seq: snapshot.eventSeq }
+  }
+
+  private async getOrCreateSession(sessionId: string, cwdOverride?: string): Promise<SessionRecord> {
     if (this.shuttingDown) throw new Error('SDK server is shutting down')
     this.scheduledSessions.delete(sessionId)
     const existing = this.sessions.get(sessionId)
     if (existing) return existing
     const pending = this.sessionCreations.get(sessionId)
     if (pending) return pending
-    return this.openSession(sessionId, false)
+    return this.openSession(sessionId, false, undefined, cwdOverride)
   }
 
-  private openSession(sessionId: string, resume: boolean, permissionMode?: string): Promise<SessionRecord> {
-    const creation = this.createSession(sessionId, resume, permissionMode)
+  private openSession(sessionId: string, resume: boolean, permissionMode?: string, cwdOverride?: string): Promise<SessionRecord> {
+    const creation = this.createSession(sessionId, resume, permissionMode, cwdOverride)
     this.sessionCreations.set(sessionId, creation)
     void creation.then(
       () => { this.sessionCreations.delete(sessionId) },
@@ -723,7 +763,7 @@ export class HarnessSdkJsonRpcServer {
     return creation
   }
 
-  private async createSession(sessionId: string, resume: boolean, permissionMode?: string): Promise<SessionRecord> {
+  private async createSession(sessionId: string, resume: boolean, permissionMode?: string, cwdOverride?: string): Promise<SessionRecord> {
     const permissions = permissionMode === undefined ? undefined : this.ctx.get('permissionPresets')
     if (permissionMode !== undefined) {
       if (permissions === undefined) throw new Error('session/resume permissionMode requires the permission-presets service')
@@ -744,7 +784,8 @@ export class HarnessSdkJsonRpcServer {
     }
     // The header records the canonical spelling of the configured directory; see SessionHeader.cwd.
     const fs = this.ctx.get('fs')
-    const cwd = fs === undefined ? this.cwd : fs.processPath(await fs.resolve(this.cwd))
+    const configuredCwd = cwdOverride ?? this.cwd
+    const cwd = fs === undefined ? configuredCwd : fs.processPath(await fs.resolve(configuredCwd))
     const meta = createdPreset === undefined ? { cwd } : { cwd, agentPreset: createdPreset }
     const handle = await (resume ? this.ctx.agents.resume({
       resumeSessionId: brandString<SessionId>(sessionId),

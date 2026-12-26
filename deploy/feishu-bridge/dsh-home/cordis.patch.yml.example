@@ -1,0 +1,31 @@
+# Example machine-local model configuration shared by every DSH profile.
+# Copy to ~/.dsh/cordis.patch.yml (or merge into an existing patch file).
+# Adjust provider name, API endpoint, model ids and credential reference for your gateway.
+- id: llm-pi-ai
+  name: "@deepseek-ai/dsh-llm-pi-ai"
+  config:
+    providers:
+      example:
+        displayName: example
+        apiKeyEnv: MODEL_API_KEY
+        api: openai-completions
+        baseURL: https://api.example.com/v1
+        # pi-ai clamps max_tokens to (contextWindow - estimated input).
+        # Keep this above existing session prompts with headroom.
+        defaultContextWindow: 500000
+        retryPolicy:
+          mode: normal
+          maxRetries: 10
+          backoff:
+            initialDelayMs: 10000
+            maxDelayMs: 60000
+            jitterRatio: 0.1
+        models:
+          - id: example-model
+            name: Example Model
+            input: [text, image]
+- id: agent-default-model
+  name: "@deepseek-ai/dsh-agent-default-model"
+  config:
+    provider: example
+    model: example-model

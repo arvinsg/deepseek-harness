@@ -75,6 +75,8 @@ export interface SessionPromptParams {
   contentBlocks: SdkPromptContentBlock[]
   /** User time zone for this prompt: UTC or IANA Area/Location. Omitted: the runtime samples its process zone for this prompt. */
   timeZone?: string
+  /** Initial working directory when this request creates a new Session. Ignored for an existing Session. */
+  cwd?: string
 }
 
 /** Inline raster input admitted into the runtime's durable attachment store. */
@@ -105,6 +107,8 @@ export interface SessionQueryParams {
   contentBlocks: SdkPromptContentBlock[]
   /** User time zone for this prompt: UTC or IANA Area/Location. Omitted: the runtime samples its process zone for this prompt. */
   timeZone?: string
+  /** Initial working directory when this request creates a new Session. Ignored for an existing Session. */
+  cwd?: string
 }
 
 /**

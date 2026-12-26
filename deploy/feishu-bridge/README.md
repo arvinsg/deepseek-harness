@@ -1,0 +1,132 @@
+# Feishu <-> DeepSeek Harness (DSH) Bridge
+
+A self-hosted bridge that connects a Feishu (Lark) self-built app bot to a persistent DeepSeek Harness SDK runtime. It lets you chat with the agent from Feishu, send images/files, create per-topic group chats, switch working directories, manage DSH Web projects, return generated files, and receive scheduled task output.
+
+## Features
+
+- Long-connection Feishu bot using `@larksuiteoapi/node-sdk` (works behind an HTTP proxy if configured).
+- Persistent `dsh --profile sdk` child process over stdio JSON-RPC.
+- Multiple sessions per Feishu chat; `/new` creates a dedicated Feishu group bound to one DSH session.
+- Session title sync back to DSH (`session/rename`) and Feishu group name (two-way refresh).
+- Group deletion / bot removal cleanup of session state and `~/.dsh/sessions` files.
+- Working directory switching with `/cwd`; DSH Web project integration with `/projects`, `/project new`, `/project use`.
+- Image/file upload from Feishu into the workspace and automatic return of images, PDFs, and other deliverables.
+- Single evolving interactive card per turn: grey processing card patched in place, then blue final answer or red failure.
+- Feishu-friendly Markdown normalization: ATX headings are converted to bold section markers, GFM tables are flattened to readable lists, bare URLs become clickable links.
+- Optional AI card directive at the start of a reply:
+
+  ```html
+  <!-- feishu-card {"title":"Daily Digest","template":"blue"} -->
+  ```
+
+  Supported templates are Feishu header colors (`blue`, `grey`, `red`, `green`, `yellow`, `orange`, `turquoise`, `wathet`, `violet`, `indigo`, `purple`, `carmine`).
+- Scheduled tasks (`schedule_create` / `schedule_edit`) are delivered back to the bound Feishu session; background scheduled turns are forwarded to the chat as live cards.
+- `/schedules` lists the tasks stored in the current instance's `DSH_HOME/storages/schedule.json`.
+- Multiple instances can run side by side using `BRIDGE_ENV_FILE`, `BRIDGE_LOG_FILE`, `BRIDGE_STATE`, and `DSH_HOME`.
+
+## Repository layout
+
+```text
+deploy/feishu-bridge/
+  bridge.mjs          # main bridge process
+  start-bridge.sh     # restart loop
+  install.sh          # bootstrap helper
+  .env.example        # configuration template (copy to .env)
+  AGENTS.md.example   # optional workspace instructions
+  dsh-home/           # model config / credentials examples
+```
+
+## Setup
+
+1. Build DSH from the repository root (Node ^24.22.3 or >=26.13.1, pnpm 11.28.5):
+
+   ```bash
+   CI=true pnpm install --frozen-lockfile
+   pnpm run build
+   ```
+
+2. Initialize the bridge directory:
+
+   ```bash
+   cd deploy/feishu-bridge
+   ./install.sh
+   ```
+
+3. Fill `.env` (copy `.env.example`):
+
+   - `FEISHU_APP_ID`, `FEISHU_APP_SECRET`
+   - `FEISHU_PROXY` if outbound requests to Feishu need a proxy
+   - `FEISHU_ALLOWED_OPEN_IDS` (comma-separated `open_id`s; strongly recommended)
+   - `DSH_WORKSPACE`, `DSH_REPO`, `DSH_PROVIDER`, `DSH_MODEL`, `BRIDGE_STATE`
+
+4. Fill `~/.dsh/.credentials.yaml` (chmod 600) with the API key referenced by `~/.dsh/cordis.patch.yml`.
+
+5. Start in tmux or another process supervisor:
+
+   ```bash
+   tmux new-session -d -s dsh-feishu "$PWD/start-bridge.sh"
+   tail -f bridge.log
+   ```
+
+## Feishu app configuration
+
+Create a Feishu **self-built app**:
+
+- Enable bot capability.
+- Events: use long-connection mode and subscribe to `im.message.receive_v1`; optionally `im.chat.updated_v1`, `im.chat.disbanded_v1`, `im.chat.member.bot.deleted_v1`.
+- Permissions: `im:message`, `im:message:send_as_bot`, `im:message.p2p_msg:readonly`, `im:message.group_at_msg:readonly`, `im:resource` (and group message permissions if you need non-@ group messages).
+- Publish a version and add users to the app availability scope.
+- Put sender `open_id`s into `FEISHU_ALLOWED_OPEN_IDS`.
+
+## Commands
+
+| Command | Description |
+|---|---|
+| `/new [title]` | Create a new group chat bound to a fresh session |
+| `/sessions` | List sessions |
+| `/switch <n\|prefix>` | Switch active session in a private chat |
+| `/title <title>` | Rename the session and its group chat |
+| `/cwd [dir\|default]` | Show or change the session working directory |
+| `/projects` | List projects registered in DSH Web |
+| `/project new <n\|title\|path> [\| group title]` | Create a project group chat |
+| `/project use <n\|title\|path>` | Switch current session working directory to a project |
+| `/schedules` | List scheduled tasks for this instance |
+| `/status` | Show current session, model, cwd, runtime state |
+| `/whoami` | Show sender open_id and chat_id |
+| `/compact` | Forward context compaction to DSH |
+| `/help` | Show help |
+
+## Multiple app instances
+
+`start-bridge.sh` supports per-instance overrides:
+
+```bash
+BRIDGE_ENV_FILE=/path/to/.env.old \
+BRIDGE_LOG_FILE=/path/to/bridge-old.log \
+DSH_HOME=/path/to/.dsh-old \
+/path/to/start-bridge.sh
+```
+
+- Set `BRIDGE_STATE` in each env file so instances keep separate state.
+- `BRIDGE_PROJECTS_HOME` can point to a shared DSH home for read-only project listing (`/projects`, `/project use`). Sessions from an instance with a different `DSH_HOME` cannot be attached to the Web project's session list; use an instance that shares the Web `DSH_HOME` for full project integration.
+- Use distinct `DSH_HOME` directories when schedules are used, so only one host owns each schedule store.
+
+## Environment variables
+
+See `.env.example` for the full list. Important ones:
+
+- `BRIDGE_ENV_FILE`: env file path (default `.env` next to `bridge.mjs`)
+- `BRIDGE_LOG_FILE`: log file for `start-bridge.sh`
+- `BRIDGE_STATE`: state JSON path
+- `DSH_HOME`: DSH home (default `~/.dsh`)
+- `DSH_WORKSPACE`, `DSH_REPO`, `DSH_PROFILE`, `DSH_PROVIDER`, `DSH_MODEL`
+- `DSH_PERMISSION_MODE`, `DSH_TIMEOUT_MS`, `DSH_AUTO_APPROVE`
+- `FEISHU_ALLOWED_OPEN_IDS`, `FEISHU_ALLOWED_CHAT_IDS`, `FEISHU_GROUP_REQUIRE_MENTION`
+
+## Security notes
+
+- Do not commit `.env`, state files, logs, or credentials.
+- Use allowlists (`FEISHU_ALLOWED_OPEN_IDS` / `FEISHU_ALLOWED_CHAT_IDS`) when the bot is shared.
+- `danger-full-access` gives the agent broad host permissions; isolate untrusted users with separate OS users/containers and workspaces.
+- Keep `DSH_PERMISSION_MODE` and app availability scoped appropriately.
+- The bridge's Feishu app secret and model API keys should only live in restricted-permission local files.

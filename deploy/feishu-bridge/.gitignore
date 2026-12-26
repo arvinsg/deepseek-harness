@@ -1,0 +1,12 @@
+# Runtime secrets and state are never committed
+.env
+state.json
+state.json.tmp
+bridge.log
+node_modules/
+.env.old
+bridge-old.log
+state.old.json
+state.json.bak-*
+README.local.md
+*.bak-*

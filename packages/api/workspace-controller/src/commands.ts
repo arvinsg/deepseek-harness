@@ -18,6 +18,7 @@ import { RemoteError, remoteErrorOf } from '@deepseek-ai/dsh-typert-protocol'
 import { workspaceView } from './feed.ts'
 import type {
   WorkspaceArchiveSessionRequest,
+  WorkspaceAttachSessionRequest,
   WorkspaceArchiveValue,
   WorkspaceArchiveAllSessionsRequest,
   WorkspaceArchiveAllSessionsValue,
@@ -66,6 +67,28 @@ export class WorkspaceCommands {
           { cause: error },
         )
       }
+    })
+  }
+
+  /**
+   * Attach an existing Session whose recorded header cwd matches the Workspace.
+   * @param request - Workspace and Session identity.
+   * @returns the updated Workspace projection.
+   */
+  attachSession(request: WorkspaceAttachSessionRequest): Promise<WorkspaceValue> {
+    return this.enqueue(async () => {
+      const workspace = this.requireWorkspace(request.workspaceId)
+      try {
+        await workspace.attachSession(brandString<SessionId>(request.sessionId))
+      } catch (error) {
+        throw new RemoteError(
+          'gateway/internal',
+          `cannot attach session "${request.sessionId}" to workspace "${request.workspaceId}": ${errorMessage(error)}`,
+          {},
+          { cause: error },
+        )
+      }
+      return { workspace: workspaceView(workspace) }
     })
   }
 
