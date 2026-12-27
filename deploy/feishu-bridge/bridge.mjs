@@ -70,6 +70,7 @@ class DshRuntime {
     this.commandCompletions = new Map() // commandId -> payload (arrived before mux response)
     this.seqBySession = new Map()
     this.activeSessions = new Set()
+    this.lastResumeErrors = new Map()
     this.observer = undefined
     this.stderrTail = []
     this.starting = undefined
@@ -312,13 +313,29 @@ class DshRuntime {
 
   async resumeIfPersisted(sessionId) {
     if (this.activeSessions.has(sessionId)) return true
-    try {
-      await this.request('session/resume', { sessionId }, 60000)
-      this.activeSessions.add(sessionId)
-      return true
-    } catch {
-      return false
+    let lastError
+    for (let attempt = 1; attempt <= 2; attempt += 1) {
+      try {
+        await this.request('session/resume', { sessionId }, 60000)
+        this.activeSessions.add(sessionId)
+        this.lastResumeErrors?.delete(sessionId)
+        return true
+      } catch (error) {
+        const message = error?.message ?? String(error)
+        if (/already open or opening/i.test(message)) {
+          this.activeSessions.add(sessionId)
+          this.lastResumeErrors?.delete(sessionId)
+          return true
+        }
+        if (/not open|missing|not exist|does not exist|no such session|unknown session/i.test(message)) return false
+        lastError = message
+        this.lastResumeErrors?.set(sessionId, message)
+        log('session resume failed:', sessionId, `attempt=${attempt}`, message)
+        if (attempt < 2) await sleep(500)
+      }
     }
+    if (lastError) this.lastResumeErrors?.set(sessionId, lastError)
+    return false
   }
 
   async renameSession(sessionId, title) {
@@ -387,6 +404,8 @@ class DshRuntime {
         if (await this.resumeIfPersisted(sessionId)) {
           return this.queryPrompt(sessionId, contentBlocks, timeoutMs, options, true)
         }
+        const resumeError = this.lastResumeErrors?.get(sessionId)
+        if (resumeError) throw new Error(`会话已存在但恢复失败：${resumeError}`)
       }
       throw error
     }
@@ -1835,12 +1854,11 @@ function ensureBackgroundTurn(client, sessionId) {
     footer,
     messages: [],
     presented: [],
-    liveCard: createLiveCard(client, chatId, footer),
+    progress: createProgressNotifier(client, chatId, footer, '定时任务 · 进度'),
     chain: Promise.resolve(),
   }
   backgroundTurns.set(sessionId, bg)
-  bg.chain = bg.liveCard
-    .update({ title: '定时任务 · 处理中', template: 'grey', markdown: '定时任务开始执行，请稍候…' })
+  bg.chain = sendCard(client, chatId, '定时任务开始执行，请稍候…', footer, { title: '定时任务 · 处理中', template: 'grey' })
     .catch(error => console.error('background card init failed:', error))
   return bg
 }
@@ -1863,15 +1881,9 @@ async function finalizeBackgroundTurn(client, bg, turnEnd) {
         template: parsedFinal.header?.template || 'blue',
       }
     : { title: '定时任务 · 处理失败', template: 'red' }
-  const chunks = splitText(finalText, 3000)
-  await bg.liveCard.update({
-    ...header,
-    markdown: chunks[0],
-    footerText: chunks.length === 1 ? bg.footer : '',
-  })
-  for (let index = 1; index < chunks.length; index += 1) {
-    await sendCard(client, bg.chatId, chunks[index], index === chunks.length - 1 ? bg.footer : '', header)
-  }
+  await bg.progress.stop()
+  await bg.chain.catch(() => {})
+  await sendCard(client, bg.chatId, finalText, bg.footer, header)
   if (deliverables.length > 0) await sendDeliverables(client, bg.chatId, deliverables, bg.footer)
   bg.session.updatedAt = nowIso()
   await saveState()
@@ -1896,10 +1908,7 @@ function setupBackgroundTurns(client) {
         .trim()
       if (!text) return
       bg.messages.push(text)
-      const shown = prettifyLocalImageLinks(text).slice(0, 3000)
-      bg.chain = bg.chain
-        .then(() => bg.liveCard.update({ title: '定时任务 · 处理中', template: 'grey', markdown: shown }))
-        .catch(error => console.error('background progress failed:', error))
+      bg.progress.update(text)
       return
     }
     if (event.type === 'deliverables/presented') {
@@ -2200,6 +2209,53 @@ async function sendCard(client, chatId, markdown, footer, header) {
  * blue final answer, patched in place via im.message.patch. Falls back to
  * separate cards if creation or patching fails.
  */
+function createProgressNotifier(client, chatId, footer, title = '进度更新') {
+  let lastSentText = ''
+  let pendingText = ''
+  let lastSentAt = 0
+  let timer = null
+  let chain = Promise.resolve()
+
+  const flush = () => {
+    if (timer) {
+      clearTimeout(timer)
+      timer = null
+    }
+    if (!pendingText) return chain
+    const text = pendingText
+    pendingText = ''
+    if (!text || text === lastSentText) return chain
+    lastSentText = text
+    lastSentAt = Date.now()
+    chain = chain
+      .then(() => sendCard(client, chatId, text.slice(0, 3000), footer, { title, template: 'grey' }))
+      .catch(error => console.error('progress send failed:', error))
+    return chain
+  }
+
+  return {
+    update(progressText) {
+      const shown = prettifyLocalImageLinks(progressText).trim()
+      if (!shown || shown === lastSentText) return
+      pendingText = shown
+      const wait = Math.max(0, 2500 - (Date.now() - lastSentAt))
+      if (wait === 0) {
+        void flush()
+      } else if (!timer) {
+        timer = setTimeout(() => { timer = null; void flush() }, wait)
+      }
+    },
+    stop() {
+      if (timer) {
+        clearTimeout(timer)
+        timer = null
+      }
+      pendingText = ''
+      return chain
+    },
+  }
+}
+
 function createLiveCard(client, chatId, footer) {
   let messageId = null
   let creationAttempted = false
@@ -2998,36 +3054,19 @@ async function handleMessage(client, data) {
   }
 
   await enqueue(session.id, async () => {
-    let liveCard
+    let progress
     try {
       const blocks = [{ type: 'text', text }]
       if (!isCommand) {
-        liveCard = createLiveCard(client, chatId, footer)
-        await liveCard.update({
-          title: isArvinui ? 'Arvin UI · 处理中…' : '处理中…',
+        await sendCard(client, chatId, '收到，正在处理，请稍候。', footer, {
+          title: isArvinui ? 'Arvin UI · 已收到' : '已收到',
           template: 'grey',
-          markdown: '正在处理你的请求，请稍候…',
         })
       }
       log('query', chatId, session.id, isArvinui ? '[arvinui]' : '', isCommand ? trimmed : trimmed.slice(0, 120))
 
-      let latestProgress = ''
-      let progressTimer = null
-      const onProgress = (progressText) => {
-        const shown = prettifyLocalImageLinks(progressText)
-        if (!shown) return
-        latestProgress = shown
-        if (progressTimer) clearTimeout(progressTimer)
-        progressTimer = setTimeout(() => {
-          progressTimer = null
-          if (!liveCard) return
-          liveCard.update({
-            title: isArvinui ? 'Arvin UI · 处理中' : '处理中',
-            template: 'grey',
-            markdown: latestProgress.slice(0, 3000),
-          }).catch(error => console.error('progress update failed:', error))
-        }, 350)
-      }
+      progress = createProgressNotifier(client, chatId, footer, isArvinui ? 'Arvin UI · 进度更新' : '进度更新')
+      const onProgress = (progressText) => progress.update(progressText)
 
       const result = isArvinui
         ? await arvinui.sendPrompt(session.arvinuiSessionId, text, {
@@ -3039,7 +3078,7 @@ async function handleMessage(client, data) {
             title: session.title,
             cwd: session.cwd,
           })
-      if (progressTimer) { clearTimeout(progressTimer); progressTimer = null }
+      await progress.stop()
       session.updatedAt = nowIso()
       await saveState()
       if (!isArvinui) await attachSessionToWorkspace(session)
@@ -3056,30 +3095,15 @@ async function handleMessage(client, data) {
         title: parsedFinal.header?.title || defaultTitle,
         template: parsedFinal.header?.template || (result.ok ? 'blue' : 'red'),
       }
-      if (liveCard) {
-        const finalChunks = splitText(finalText, 3000)
-        await liveCard.update({
-          ...finalHeader,
-          markdown: finalChunks[0],
-          footerText: finalChunks.length === 1 ? footer : '',
-        })
-        for (let index = 1; index < finalChunks.length; index += 1) {
-          await sendCard(client, chatId, finalChunks[index], index === finalChunks.length - 1 ? footer : '', finalHeader)
-        }
-      } else {
-        await sendCard(client, chatId, finalText, footer, finalHeader)
-      }
+      await sendCard(client, chatId, finalText, footer, finalHeader)
       if (deliverables.length > 0) {
         await sendDeliverables(client, chatId, deliverables, footer)
       }
     } catch (error) {
       console.error('handle message failed:', error)
       const message = `处理失败：${error?.message ?? error}`
-      if (liveCard) {
-        await liveCard.update({ title: '处理失败', template: 'red', markdown: message, footerText: footer }).catch(() => {})
-      } else {
-        await sendCard(client, chatId, message, footer, { title: '处理失败', template: 'red' }).catch(() => {})
-      }
+      if (progress) await progress.stop().catch(() => {})
+      await sendCard(client, chatId, message, footer, { title: '处理失败', template: 'red' }).catch(() => {})
     }
   })
 }

@@ -886,6 +886,8 @@ export class HarnessSdkJsonRpcServer {
     if (existing) return existing
     const pending = this.sessionCreations.get(sessionId)
     if (pending) return pending
+    const persisted = await this.ctx.get('sessionPersistence')?.stat(brandString<SessionId>(sessionId))
+    if (persisted !== undefined) return this.openSession(sessionId, true, undefined, cwdOverride)
     return this.openSession(sessionId, false, undefined, cwdOverride)
   }
 
