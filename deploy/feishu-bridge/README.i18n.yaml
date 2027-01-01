@@ -1,0 +1,37 @@
+# Bilingual-pair consistency record for README.md (docs/i18n/README.md): per heading
+# section, a hash of its English and Chinese blocks outside code blocks and generated regions.
+# After editing either side, bring the other along and re-record with:
+#   pnpm run verify-translation-pairing --write deploy/feishu-bridge/README.md
+/feishu-deepseek-harness-dsh-bridge:
+  en: 5ed389255ef4d1c0
+  zh: d1b60d1dc0381542
+/feishu-deepseek-harness-dsh-bridge/features:
+  en: 8448db6cc6fb1d1d
+  zh: 7c4f328135901e94
+/feishu-deepseek-harness-dsh-bridge/repository-layout:
+  en: e0b878e218330b9f
+  zh: 174654625b6b6cd9
+/feishu-deepseek-harness-dsh-bridge/setup:
+  en: 81d4a348085d7970
+  zh: fc9b6e5e90f32e70
+/feishu-deepseek-harness-dsh-bridge/feishu-app-configuration:
+  en: 532db2705706b9c3
+  zh: eeb59c6e86f270b3
+/feishu-deepseek-harness-dsh-bridge/commands:
+  en: 4cdb65acc651d3dc
+  zh: 6bfa534aaf2a12cf
+/feishu-deepseek-harness-dsh-bridge/arvin-ui-integration:
+  en: d9ba95e8d8c6d623
+  zh: 0cac4c69f4745b58
+/feishu-deepseek-harness-dsh-bridge/multiple-app-instances:
+  en: 1d0bf74c962e80d3
+  zh: 84c0ef46ef447130
+/feishu-deepseek-harness-dsh-bridge/delivery-and-long-tasks:
+  en: a2f516e808cacbbd
+  zh: e7e90eb2a2a5c3b0
+/feishu-deepseek-harness-dsh-bridge/environment-variables:
+  en: 074578e7846b2d6e
+  zh: f47fa1f61cb062a9
+/feishu-deepseek-harness-dsh-bridge/security-notes:
+  en: a04133bffdd0f30d
+  zh: ff8bd8e20897fdd9

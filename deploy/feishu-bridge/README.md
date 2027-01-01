@@ -1,5 +1,7 @@
 # Feishu <-> DeepSeek Harness (DSH) Bridge
 
+English | [中文](README.zh.md)
+
 A self-hosted bridge that connects a Feishu (Lark) self-built app bot to a persistent DeepSeek Harness SDK runtime. It lets you chat with the agent from Feishu, send images/files, create per-topic group chats, switch working directories, manage DSH Web projects, return generated files, and receive scheduled task output.
 
 ## Features
@@ -11,7 +13,7 @@ A self-hosted bridge that connects a Feishu (Lark) self-built app bot to a persi
 - Group deletion / bot removal cleanup of session state and `~/.dsh/sessions` files.
 - Working directory switching with `/cwd`; DSH Web project integration with `/projects`, `/project new`, `/project use`.
 - Image/file upload from Feishu into the workspace and automatic return of images, PDFs, and other deliverables.
-- Single evolving interactive card per turn: grey processing card patched in place, then blue final answer or red failure.
+- Each request gets one receipt and a separate final notification. Long replies span multiple cards. Progress cards show tool names and elapsed time. Delivery retries reuse the same Feishu UUID for each message.
 - Feishu-friendly Markdown normalization: ATX headings are converted to bold section markers, GFM tables are flattened to readable lists, bare URLs become clickable links.
 - Optional AI card directive at the start of a reply:
 
@@ -20,7 +22,7 @@ A self-hosted bridge that connects a Feishu (Lark) self-built app bot to a persi
   ```
 
   Supported templates are Feishu header colors (`blue`, `grey`, `red`, `green`, `yellow`, `orange`, `turquoise`, `wathet`, `violet`, `indigo`, `purple`, `carmine`).
-- Scheduled tasks (`schedule_create` / `schedule_edit`) are delivered back to the bound Feishu session; background scheduled turns are forwarded to the chat as live cards.
+- Scheduled tasks (`schedule_create` / `schedule_edit`) send a start notification and a final result to the bound chat.
 - `/schedules` lists the tasks stored in the current instance's `DSH_HOME/storages/schedule.json`.
 - Per-session DSH model selection: `/models` lists models from the SDK runtime provider catalog, `/model <selector>` switches the current session model and persists a `model/selection` event, and `/model default` restores the initialized route. SDK RPCs `models/list`, `session/selectModel`, and `session/model` back this feature; resumed sessions preserve their recorded model selection.
 - Multiple instances can run side by side using `BRIDGE_ENV_FILE`, `BRIDGE_LOG_FILE`, `BRIDGE_STATE`, and `DSH_HOME`.
@@ -132,6 +134,16 @@ DSH_HOME=/path/to/.dsh-old \
 - Set `BRIDGE_STATE` in each env file so instances keep separate state.
 - `BRIDGE_PROJECTS_HOME` can point to a shared DSH home for read-only project listing (`/projects`, `/project use`). Sessions from an instance with a different `DSH_HOME` cannot be attached to the Web project's session list; use an instance that shares the Web `DSH_HOME` for full project integration.
 - Use distinct `DSH_HOME` directories when schedules are used, so only one host owns each schedule store.
+
+## Delivery and long tasks
+
+Tool updates are sampled every 30 seconds and each tool name appears at most once per request. The bridge reports elapsed time after five minutes without a notification and warns after ten minutes without runtime activity. The final notification carries the answer. A queued request gets its receipt when queued.
+
+`DSH_TIMEOUT_MS` and `ARVINUI_TIMEOUT_MS` default to three hours (10800000 ms). They control the long-task notice. The bridge keeps the session queue occupied while the task runs. DSH waits for the SDK completion barrier and matches the prompt receipt to its recorded turn. Arvin UI checks the original run after 30 minutes of inactivity, when the time budget expires, or when the connection closes. A disconnected bridge follows that run through the HTTP API. Keep the bridge running until pending deliveries finish. Its queue and active observers live in memory.
+
+Set `DSH_WEB_FALLBACK=1` only on the instance sharing its session store with the local DSH Web server. When Web holds the write lock on an idle session, the bridge can submit an ordinary prompt to that agent and read the matching result. This path uses the Web agent's permissions and model. Answer approval requests in Web. Busy sessions and native commands require the owning instance. The default is disabled.
+
+Run `node --test bridge.test.mjs` in this directory to exercise delivery and recovery with simulated services.
 
 ## Environment variables
 

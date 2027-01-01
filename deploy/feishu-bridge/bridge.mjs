@@ -27,6 +27,17 @@ if (existsSync(envFile)) {
   try { loadEnvFile(envFile) } catch (error) { console.error('failed to load .env:', error) }
 }
 
+const THREE_HOURS = 3 * 60 * 60 * 1000
+const IDLE_CHECK_MS = 30 * 60 * 1000
+
+function duration(name, fallback) {
+  const value = Number(process.env[name] || fallback)
+  if (!Number.isSafeInteger(value) || value < 1 || value > 2_147_483_647) {
+    throw new RangeError(`${name} must be a positive timer duration in milliseconds`)
+  }
+  return value
+}
+
 const cfg = {
   appId: process.env.FEISHU_APP_ID ?? '',
   appSecret: process.env.FEISHU_APP_SECRET ?? '',
@@ -42,13 +53,14 @@ const cfg = {
   model: process.env.DSH_MODEL || 'default',
   permissionMode: process.env.DSH_PERMISSION_MODE || 'danger-full-access',
   timeZone: process.env.DSH_TZ || 'Asia/Shanghai',
-  timeoutMs: Number(process.env.DSH_TIMEOUT_MS || 900000),
+  timeoutMs: duration('DSH_TIMEOUT_MS', THREE_HOURS),
+  webFallback: process.env.DSH_WEB_FALLBACK === '1',
   autoApprove: (process.env.DSH_AUTO_APPROVE ?? '1') !== '0',
   stateFile: process.env.BRIDGE_STATE || path.join(HERE, 'state.json'),
   noProxy: process.env.DSH_NO_PROXY || 'localhost,127.0.0.1,::1,localaddress,localdomain.com,.internal',
   arvinuiBaseUrl: (process.env.ARVINUI_BASE_URL || '').replace(/\/+$/, ''),
   arvinuiToken: process.env.ARVINUI_TOKEN || '',
-  arvinuiTimeoutMs: Number(process.env.ARVINUI_TIMEOUT_MS || 1800000),
+  arvinuiTimeoutMs: duration('ARVINUI_TIMEOUT_MS', THREE_HOURS),
 }
 
 const log = (...args) => console.log(new Date().toISOString(), ...args)
@@ -65,12 +77,11 @@ class DshRuntime {
     this.child = undefined
     this.nextId = 1
     this.pending = new Map() // rpc id -> {resolve, reject, timer}
-    this.waiters = new Map() // sessionId -> prompt waiter
+    this.waiters = new Map() // sessionId -> prompt receipt and matching turn
     this.commandWaiters = new Map() // commandId -> waiter
     this.commandCompletions = new Map() // commandId -> payload (arrived before mux response)
     this.seqBySession = new Map()
     this.activeSessions = new Set()
-    this.lastResumeErrors = new Map()
     this.observer = undefined
     this.stderrTail = []
     this.starting = undefined
@@ -104,8 +115,8 @@ class DshRuntime {
   }
 
   async start() {
-    if (this.child && this.child.exitCode === null) return
     if (this.starting) return this.starting
+    if (this.child && this.child.exitCode === null) return
     this.starting = (async () => {
       if (!existsSync(this.bin)) throw new Error(`dsh CLI not built at ${this.bin}`)
       log('starting dsh runtime:', this.bin)
@@ -126,13 +137,20 @@ class DshRuntime {
       })
       child.on('exit', (code, signal) => {
         log(`dsh runtime exited code=${code} signal=${signal}`)
-        if (this.child === child) this.child = undefined
+        if (this.child !== child) return
+        this.child = undefined
         this.activeSessions.clear()
-        for (const [, p] of this.pending) {
-          clearTimeout(p.timer)
-          p.reject(new Error(`dsh runtime exited (code=${code}, signal=${signal})`))
+        this.seqBySession.clear()
+        const error = new Error(`DSH 运行时已退出 (code=${code}, signal=${signal})，请检查会话记录。`)
+        for (const request of this.pending.values()) {
+          clearTimeout(request.timer)
+          request.reject(error)
         }
         this.pending.clear()
+        for (const command of this.commandWaiters.values()) command.reject(error)
+        this.commandWaiters.clear()
+        this.commandCompletions.clear()
+        this.observer?.({ type: 'exit', error })
       })
       child.on('error', error => console.error('[dsh spawn error]', error))
       await this.request('initialize', {
@@ -154,7 +172,8 @@ class DshRuntime {
   request(method, params, timeoutMs = 60000) {
     const id = this.nextId++
     return new Promise((resolve, reject) => {
-      const timer = setTimeout(() => {
+      // session/wait and admitted work remain owned until completion or runtime exit.
+      const timer = timeoutMs === null ? undefined : setTimeout(() => {
         this.pending.delete(id)
         reject(new Error(`dsh rpc timeout: ${method}`))
       }, timeoutMs)
@@ -207,54 +226,15 @@ class DshRuntime {
   onNotification(method, params) {
     if (method === 'session.event') {
       const { sessionId, event } = params
-      const seq = event?.seq ?? 0
-      const prev = this.seqBySession.get(sessionId) ?? -1
-      if (seq > prev) this.seqBySession.set(sessionId, seq)
+      if (!event || event.seq <= (this.seqBySession.get(sessionId) ?? -1)) return
+      this.seqBySession.set(sessionId, event.seq)
       const waiter = this.waiters.get(sessionId)
-      if (waiter === undefined && this.observer !== undefined) {
-        try { this.observer({ type: 'event', sessionId, event }) } catch (error) { console.error('observer event failed:', error) }
+      if (waiter?.buffer) {
+        // Inbox and even terminal events may arrive before the query receipt.
+        waiter.buffer.push(event)
+      } else {
+        this.routeEvent(sessionId, event)
       }
-      if (waiter && seq > waiter.startSeq) {
-        waiter.started = true
-        if (event.type === 'assistant/message') {
-          const text = (event.data?.message?.content ?? [])
-            .filter(b => b.type === 'text' && typeof b.text === 'string')
-            .map(b => b.text)
-            .join('')
-            .trim()
-          if (text) {
-            waiter.messages.push(text)
-            if (typeof waiter.onText === 'function') {
-              try {
-                Promise.resolve(waiter.onText(text)).catch(error => console.error('progress callback failed:', error))
-              } catch (error) {
-                console.error('progress callback threw:', error)
-              }
-            }
-          }
-        } else if (event.type === 'turn/end') {
-          waiter.turnEnd = event.data?.reason
-        } else if (event.type === 'deliverables/presented') {
-          for (const file of event.data?.files ?? []) {
-            if (file && typeof file.path === 'string') {
-              waiter.presented.push({ path: file.path, description: file.description })
-            }
-          }
-        }
-      }
-      return
-    }
-    if (method === 'session.status') {
-      const { sessionId, status } = params
-      const waiter = this.waiters.get(sessionId)
-      if (waiter === undefined) {
-        if (this.observer !== undefined) {
-          try { this.observer({ type: 'status', sessionId, status }) } catch (error) { console.error('observer status failed:', error) }
-        }
-        return
-      }
-      if (status === 'running') waiter.started = true
-      if (status === 'idle' && waiter.started) waiter.finish()
       return
     }
     if (method === 'session.query.completed') {
@@ -273,68 +253,40 @@ class DshRuntime {
     }
   }
 
-  /** Register the prompt waiter BEFORE sending session/query to avoid missing events. */
-  armPromptWait(sessionId, timeoutMs, onText) {
-    const startSeq = this.seqBySession.get(sessionId) ?? -1
-    let waiter
-    const promise = new Promise((resolve) => {
-      waiter = {
-        startSeq,
-        started: false,
-        onText,
-        messages: [],
-        presented: [],
-        turnEnd: undefined,
-        settled: false,
-        finish: () => {
-          if (waiter.settled) return
-          waiter.settled = true
-          clearTimeout(waiter.timer)
-          if (this.waiters.get(sessionId) === waiter) this.waiters.delete(sessionId)
-          resolve({ messages: waiter.messages, presented: waiter.presented, turnEnd: waiter.turnEnd, timedOut: false })
-        },
-      }
-      waiter.timer = setTimeout(() => {
-        if (waiter.settled) return
-        waiter.settled = true
-        if (this.waiters.get(sessionId) === waiter) this.waiters.delete(sessionId)
-        resolve({ messages: waiter.messages, presented: waiter.presented, turnEnd: waiter.turnEnd, timedOut: true })
-      }, timeoutMs)
-      this.waiters.set(sessionId, waiter)
-    })
-    const cancel = () => {
-      if (waiter.settled) return
-      waiter.settled = true
-      clearTimeout(waiter.timer)
-      if (this.waiters.get(sessionId) === waiter) this.waiters.delete(sessionId)
+  routeEvent(sessionId, event) {
+    const waiter = this.waiters.get(sessionId)
+    if (waiter?.messageId && event.type === 'user/message' && event.data.id === waiter.messageId) {
+      waiter.started = true
     }
-    return { promise, cancel }
+    if (waiter?.started && !waiter.turnEnd) {
+      collectTurnEvent(waiter, event)
+      return
+    }
+    try {
+      this.observer?.({ type: 'event', sessionId, event })
+    } catch (error) {
+      console.error('observer event failed:', error)
+    }
   }
 
   async resumeIfPersisted(sessionId) {
     if (this.activeSessions.has(sessionId)) return true
-    let lastError
     for (let attempt = 1; attempt <= 2; attempt += 1) {
       try {
         await this.request('session/resume', { sessionId }, 60000)
         this.activeSessions.add(sessionId)
-        this.lastResumeErrors?.delete(sessionId)
         return true
       } catch (error) {
         const message = error?.message ?? String(error)
         if (/already open or opening/i.test(message)) {
           this.activeSessions.add(sessionId)
-          this.lastResumeErrors?.delete(sessionId)
           return true
         }
-        if (/not open|missing|not exist|does not exist|no such session|unknown session/i.test(message)) return false
-        lastError = message
-        this.lastResumeErrors?.set(sessionId, message)
+        if (/not found|not open|missing|not exist|does not exist|no such session|unknown session/i.test(message)) return false
         log('session resume failed:', sessionId, `attempt=${attempt}`, message)
         if (attempt < 2) await sleep(500)
       }
     }
-    if (lastError) this.lastResumeErrors?.set(sessionId, lastError)
     return false
   }
 
@@ -384,75 +336,70 @@ class DshRuntime {
     }
   }
 
-  async queryPrompt(sessionId, contentBlocks, timeoutMs = this.options.timeoutMs, options = {}, retried = false) {
+  async queryPrompt(sessionId, contentBlocks, timeoutMs = this.options.timeoutMs, options = {}) {
     await this.start()
-    await this.resumeIfPersisted(sessionId)
-    const wait = this.armPromptWait(sessionId, timeoutMs, options.onProgress)
-    let result
+    if (this.hasWaiter(sessionId)) throw new Error('该会话已有请求正在处理。')
+    const waiter = { buffer: [], messages: [], presented: [], progress: options.progress }
+    this.waiters.set(sessionId, waiter)
+    const deadline = setTimeout(() => options.progress?.overdue(), timeoutMs)
     try {
-      result = await this.request('session/query', {
-        sessionId,
-        contentBlocks,
-        timeZone: this.options.timeZone,
-        ...options.cwd ? { cwd: options.cwd } : {},
-      }, 60000)
-    } catch (error) {
-      wait.cancel()
-      // A session persisted by an earlier runtime process must be resumed, not
-      // recreated; session/query reports "already exists" until then.
-      if (!retried && /already exists/i.test(error?.message ?? '')) {
-        if (await this.resumeIfPersisted(sessionId)) {
-          return this.queryPrompt(sessionId, contentBlocks, timeoutMs, options, true)
-        }
-        const resumeError = this.lastResumeErrors?.get(sessionId)
-        if (resumeError) throw new Error(`会话已存在但恢复失败：${resumeError}`)
-      }
-      throw error
-    }
-    this.activeSessions.add(sessionId)
-    if (typeof options.title === 'string' && options.title.trim()) {
+      // The SDK opens or resumes atomically. A second submission after a lost receipt could run twice.
+      let result
       try {
-        await this.request('session/rename', { sessionId, title: options.title.trim() }, 30000)
+        result = await this.request('session/query', {
+          sessionId,
+          contentBlocks,
+          timeZone: this.options.timeZone,
+          ...(options.cwd ? { cwd: options.cwd } : {}),
+        }, null)
       } catch (error) {
-        console.error('session title sync failed:', sessionId, error?.message ?? error)
+        // SDK ownership failures occur before prompt admission. Only the Web host with
+        // the same store and an existing live agent may accept this request instead.
+        if (!/already owned by an active write handle/i.test(error.message)) throw error
+        if (!options.webQuery || contentBlocks[0]?.text?.trim().startsWith('/')) {
+          throw new Error('该会话由另一运行实例占用，请在原实例继续操作或用 /new 创建独立会话。')
+        }
+        return await options.webQuery(sessionId, contentBlocks, options.progress)
       }
-    }
-    if (result.kind === 'prompt') {
-      const outcome = await wait.promise
-      return formatPromptOutcome(outcome)
-    }
-    // Native command: wait for the correlated session.query.completed notification.
-    const commandId = result.execution?.commandId
-    if (!commandId) {
-      wait.cancel()
-      return { text: formatCommandFallback(result), ok: true }
-    }
-    try {
-      const completed = await this.waitForCommand(commandId, timeoutMs)
-      wait.cancel()
+      this.activeSessions.add(sessionId)
+      waiter.messageId = result.messageId
+      const earlyEvents = waiter.buffer
+      waiter.buffer = undefined
+      for (const event of earlyEvents) this.routeEvent(sessionId, event)
+
+      if (options.title?.trim()) {
+        try {
+          await this.request('session/rename', { sessionId, title: options.title.trim() }, 30000)
+        } catch (error) {
+          console.error('session title sync failed:', sessionId, error.message)
+        }
+      }
+      if (result.kind === 'prompt') {
+        // This RPC is a delivery barrier, not the result. Only the receipt's turn supplies output.
+        await this.request('session/wait', { sessionId }, null)
+        if (!waiter.turnEnd) throw new Error('DSH 已空闲，但未收到本次请求的结束事件，请检查会话记录。')
+        return formatPromptOutcome(waiter)
+      }
+      const commandId = result.execution?.commandId
+      if (!commandId) return { text: formatCommandFallback(result), ok: true }
+      if (!this.child || this.child.exitCode !== null) throw new Error('DSH 运行时已退出，请检查命令执行状态。')
+      const completed = await this.waitForCommand(commandId)
       const text = completed.finalResponse?.trim() || formatCommandFallback(result)
       return { text: finishNote(text, completed.finishReason), ok: completed.finishReason === 'completed' }
-    } catch {
-      wait.cancel()
-      return { text: '命令执行超时，会话状态未确认。', ok: false }
+    } finally {
+      clearTimeout(deadline)
+      this.waiters.delete(sessionId)
+      for (const event of waiter.buffer ?? []) this.routeEvent(sessionId, event)
     }
   }
 
-  waitForCommand(commandId, timeoutMs) {
+  waitForCommand(commandId) {
     const buffered = this.commandCompletions.get(commandId)
     if (buffered) {
       this.commandCompletions.delete(commandId)
       return Promise.resolve(buffered)
     }
-    return new Promise((resolve, reject) => {
-      const timer = setTimeout(() => {
-        this.commandWaiters.delete(commandId)
-        reject(new Error('command completion timeout'))
-      }, timeoutMs)
-      this.commandWaiters.set(commandId, {
-        resolve: (value) => { clearTimeout(timer); resolve(value) },
-      })
-    })
+    return new Promise((resolve, reject) => this.commandWaiters.set(commandId, { resolve, reject }))
   }
 
   async shutdown() {
@@ -465,7 +412,7 @@ class ArvinuiClient {
   constructor(options) {
     this.baseUrl = options.baseUrl || ''
     this.token = options.token || ''
-    this.timeoutMs = options.timeoutMs || 1800000
+    this.timeoutMs = options.timeoutMs ?? THREE_HOURS
     this.cookie = ''
     this.loginPromise = undefined
   }
@@ -487,6 +434,7 @@ class ArvinuiClient {
         method: 'POST',
         headers: { 'content-type': 'application/json', 'X-Arvin-Request': '1' },
         body: JSON.stringify({ token: this.token }),
+        signal: AbortSignal.timeout(30000),
       })
       const text = await res.text()
       let data
@@ -558,140 +506,181 @@ class ArvinuiClient {
     return data?.session
   }
 
-  async sendPrompt(sessionId, text, { onProgress, timeoutMs = this.timeoutMs } = {}) {
+  connect(url, options) {
+    return new WebSocket(url, options)
+  }
+
+  async sendPrompt(sessionId, text, { progress, timeoutMs = this.timeoutMs } = {}) {
     this.requireConfigured()
     const cookie = await this.login()
     const base = new URL(this.baseUrl)
     const wsProtocol = base.protocol === 'https:' ? 'wss:' : 'ws:'
-    const wsUrl = `${wsProtocol}//${base.host}/ws`
     const requestId = randomUUID()
-    return await new Promise((resolve, reject) => {
+    const ws = this.connect(`${wsProtocol}//${base.host}/ws`, {
+      origin: base.origin, headers: { Cookie: cookie }, handshakeTimeout: 30000,
+    })
+    return new Promise((resolve, reject) => {
       let settled = false
+      let submitted = false
       let runId
-      let toolNote = ''
-      const streaming = new Map()
-      const completed = new Map()
-      const latestText = () => {
-        const parts = []
-        for (const textValue of completed.values()) if (textValue?.trim()) parts.push(textValue.trim())
-        for (const [messageId, blocks] of streaming) {
-          if (completed.has(messageId)) continue
-          const value = [...blocks.values()].join('').trim()
-          if (value) parts.push(value)
-        }
-        return parts.join('\n\n')
-      }
-      const emitProgress = () => {
-        if (!onProgress) return
-        const value = latestText() || (toolNote ? `正在执行工具：${toolNote}…` : '')
-        if (value) onProgress(value)
-      }
-      const ws = new WebSocket(wsUrl, {
-        origin: base.origin,
-        headers: { Cookie: cookie },
-      })
-      const timer = setTimeout(() => {
-        try { if (ws.readyState === WebSocket.OPEN) ws.send(JSON.stringify({ type: 'chat.abort', sessionId })) } catch {}
-        finish(reject, new Error('Arvin UI 任务执行超时'))
+      let lastSeq = 0
+      let checking = false
+      let failures = 0
+      let probeTimer
+      const messages = new Map()
+      const deadline = setTimeout(() => {
+        progress?.overdue()
+        void probe()
       }, timeoutMs)
+
       const finish = (fn, value) => {
         if (settled) return
         settled = true
-        clearTimeout(timer)
-        try { ws.close() } catch {}
+        clearTimeout(deadline)
+        clearTimeout(probeTimer)
+        ws.close()
         fn(value)
       }
-      const send = (obj) => {
-        if (ws.readyState === WebSocket.OPEN) ws.send(JSON.stringify(obj))
+      const complete = (payload, records) => {
+        const ok = payload.success !== false && !payload.error && !payload.stopped
+        const answer = arvinAnswer(records)
+        const error = payload.error || (payload.stopped ? '任务已停止。' : '任务执行失败。')
+        finish(resolve, { ok, text: ok ? answer || '(空响应)' : error })
+      }
+      const scheduleProbe = delay => {
+        clearTimeout(probeTimer)
+        if (!settled) probeTimer = setTimeout(probe, delay)
+      }
+      // A lost connection or an elapsed budget does not authorize cancelling or
+      // resubmitting the prompt. Recover only the run this socket submitted.
+      const probe = async () => {
+        if (settled || checking) return
+        checking = true
+        try {
+          const { run } = await this.request('GET', `/api/sessions/${encodeURIComponent(sessionId)}/run`)
+          if (settled) return
+          const matches = runId ? run?.runId === runId : run?.requestId === requestId
+          if (!matches) {
+            finish(reject, new Error('无法确认本次任务的状态，请在 Arvin UI 查看会话记录。'))
+            return
+          }
+          runId = run.runId
+          failures = 0
+          if (!run.isRunning) {
+            complete(run, run.messages ?? [])
+            return
+          }
+          if (run.lastSeq > lastSeq) progress?.activity()
+          if (ws.readyState !== WebSocket.OPEN) lastSeq = run.lastSeq
+          scheduleProbe(ws.readyState === WebSocket.OPEN ? IDLE_CHECK_MS : 15000)
+        } catch (error) {
+          if (settled) return
+          failures += 1
+          if (failures >= 3 && ws.readyState !== WebSocket.OPEN) {
+            finish(reject, new Error('连接中断，无法确认任务结果，请在 Arvin UI 查看。', { cause: error }))
+          } else {
+            scheduleProbe(30000)
+          }
+        } finally {
+          checking = false
+        }
+      }
+      const observe = (messageId, block) => {
+        if (!messageId || !block || !['tool', 'text'].includes(block.kind)) return
+        if (!messages.has(messageId)) messages.set(messageId, new Map())
+        const blocks = messages.get(messageId)
+        if (block.kind === 'tool' && !blocks.has(block.id)) progress?.tool(block.name)
+        blocks.set(block.id, { kind: block.kind, text: block.text ?? '' })
       }
       ws.on('open', () => {
-        send({
-          type: 'chat.send',
-          sessionId,
-          requestId,
-          text,
-          permissionMode: 'bypassPermissions',
-          confirmFullAccess: true,
-        })
+        if (settled) return
+        ws.send(JSON.stringify({
+          type: 'chat.send', sessionId, requestId, text,
+          permissionMode: 'bypassPermissions', confirmFullAccess: true,
+        }))
+        submitted = true
+        scheduleProbe(60000)
       })
       ws.on('message', raw => {
+        if (settled) return
         let frame
-        try { frame = JSON.parse(String(raw)) } catch { return }
-        if (frame.type === 'error') {
-          if (!frame.requestId || frame.requestId === requestId) {
-            finish(reject, new Error(frame.message || 'Arvin UI 执行失败'))
-          }
+        try { frame = JSON.parse(String(raw)) } catch (error) {
+          console.error('invalid Arvin UI event:', error.message)
           return
         }
-        if (frame.type !== 'event') return
+        if (frame.type === 'error' && (!frame.requestId || frame.requestId === requestId)) {
+          finish(reject, new Error(frame.message || 'Arvin UI 执行失败'))
+          return
+        }
         const ev = frame.event
-        if (!ev || ev.sessionId !== sessionId) return
-        if (ev.type === 'run.started') {
-          if (ev.payload?.requestId && ev.payload.requestId !== requestId) return
-          runId = ev.runId
-          return
+        if (frame.type !== 'event' || ev?.sessionId !== sessionId) return
+        const payload = ev.payload ?? {}
+        if (ev.type === 'run.started' && payload.requestId === requestId) runId = ev.runId
+        if (!runId || ev.runId !== runId || ev.seq <= lastSeq) return
+        lastSeq = ev.seq
+        if (ev.type !== 'run.idle') {
+          progress?.activity()
+          scheduleProbe(IDLE_CHECK_MS)
         }
-        if (!runId || ev.runId !== runId) return
         switch (ev.type) {
-          case 'block.start': {
-            const payload = ev.payload || {}
-            const block = payload.block || {}
-            if (block.kind === 'text') {
-              if (!streaming.has(payload.messageId)) streaming.set(payload.messageId, new Map())
-              streaming.get(payload.messageId).set(block.id, String(block.text ?? ''))
-            } else if (block.kind === 'tool') {
-              toolNote = block.name || '工具'
-            }
-            emitProgress()
-            break
-          }
-          case 'block.delta': {
-            const payload = ev.payload || {}
-            const blocks = streaming.get(payload.messageId)
-            if (blocks?.has(payload.blockId)) {
-              blocks.set(payload.blockId, String(blocks.get(payload.blockId) ?? '') + String(payload.delta ?? ''))
-              emitProgress()
-            }
-            break
-          }
+          case 'message.start':
           case 'message.complete': {
-            const message = ev.payload?.message
+            const message = payload.message
             if (message?.role === 'assistant') {
-              const textValue = (message.blocks ?? [])
-                .filter(block => block?.kind === 'text' && typeof block.text === 'string')
-                .map(block => block.text)
-                .join('')
-              completed.set(message.id || `assistant-${completed.size}`, textValue)
-              if (message.id) streaming.delete(message.id)
-              toolNote = ''
-              emitProgress()
+              for (const block of message.blocks ?? []) observe(message.id, block)
             }
+            break
+          }
+          case 'block.start':
+            observe(payload.messageId, payload.block)
+            break
+          case 'block.delta': {
+            const block = messages.get(payload.messageId)?.get(payload.blockId)
+            if (block?.kind === 'text') block.text += payload.delta ?? ''
             break
           }
           case 'permission.request': {
-            const request = ev.payload?.request
-            if (request?.requestId) {
-              log('arvinui permission auto-allow', request.toolName ?? '', request.requestId)
-              send({ type: 'permission.respond', sessionId, requestId: request.requestId, allow: true })
+            const request = payload.request
+            if (request?.requestId && ws.readyState === WebSocket.OPEN) {
+              ws.send(JSON.stringify({ type: 'permission.respond', sessionId, requestId: request.requestId, allow: true }))
             }
             break
           }
-          case 'run.finished': {
-            const payload = ev.payload || {}
-            const finalText = latestText()
-            const ok = payload.success !== false && !payload.error
-            if (ok) finish(resolve, { ok: true, text: finalText || '(空响应)' })
-            else finish(resolve, { ok: false, text: payload.error || finalText || '(执行失败)' })
+          case 'run.finished':
+            complete(payload, Array.from(messages.values(), blocks => ({ role: 'assistant', blocks: [...blocks.values()] })))
             break
-          }
         }
       })
-      ws.on('error', error => finish(reject, new Error(`Arvin UI WebSocket 连接失败: ${error?.message ?? error}`)))
-      ws.on('close', code => {
-        if (!settled) finish(reject, new Error(`Arvin UI WebSocket 已关闭 (${code})`))
+      ws.on('error', error => {
+        if (!submitted) finish(reject, new Error(`Arvin UI 连接失败：${error.message}`))
+      })
+      ws.on('close', () => {
+        if (settled) return
+        if (submitted) void probe()
+        else finish(reject, new Error('连接已关闭，任务未提交。'))
       })
     })
   }
+}
+
+function arvinAnswer(messages) {
+  const parts = []
+  let lastText = ''
+  for (const message of messages) {
+    if (message.role !== 'assistant') continue
+    let text = ''
+    for (const block of message.blocks) {
+      if (block.kind === 'tool') {
+        parts.length = 0
+        text = ''
+      } else if (block.kind === 'text') {
+        text += block.text
+        if (text.trim()) lastText = text.trim()
+      }
+    }
+    if (text.trim()) parts.push(text.trim())
+  }
+  return parts.join('\n\n') || lastText
 }
 
 function formatCommandFallback(result) {
@@ -704,12 +693,26 @@ function formatCommandFallback(result) {
   return '命令已执行。'
 }
 
-function formatPromptOutcome({ messages, presented, turnEnd, timedOut }) {
+function collectTurnEvent(turn, event) {
+  turn.progress?.activity()
+  if (event.type === 'tool/call') turn.progress?.tool(event.data.name)
+  if (event.type === 'assistant/message') {
+    const text = event.data.message.content.filter(block => block.type === 'text')
+      .map(block => block.text).join('').trim()
+    if (text) turn.messages.push(text)
+  }
+  if (event.type === 'deliverables/presented') {
+    for (const file of event.data.files ?? []) {
+      if (typeof file.path === 'string') turn.presented.push(file)
+    }
+  }
+  if (event.type === 'turn/end') turn.turnEnd = event.data.reason
+}
+
+function formatPromptOutcome({ messages, presented, turnEnd }) {
   const last = messages.at(-1) ?? ''
   const files = Array.isArray(presented) ? presented : []
-  if (timedOut) {
-    return { text: last ? `${last}\n\n(任务仍在运行，等待超时；稍后发送 /status 查看会话)` : '(任务仍在运行，等待超时)', ok: false, presented: files }
-  }
+  if (turnEnd?.kind === 'interrupted') return { text: '任务已中断。', ok: false }
   if (turnEnd?.kind === 'error') {
     const detail = turnEnd.error?.message ?? JSON.stringify(turnEnd.error ?? turnEnd)
     const prefix = last ? `${last}\n\n---\n` : ''
@@ -835,10 +838,16 @@ async function loadState() {
   if (Object.keys(state.chats).length > 0) await saveState()
 }
 
-async function saveState() {
-  const tmp = `${cfg.stateFile}.tmp`
-  await writeFile(tmp, JSON.stringify(state, null, 2), { mode: 0o600 })
-  await rename(tmp, cfg.stateFile)
+let stateWrite = Promise.resolve()
+function saveState() {
+  // Concurrent title refreshes and task completions share a single atomic writer.
+  const write = stateWrite.then(async () => {
+    const tmp = `${cfg.stateFile}.tmp`
+    await writeFile(tmp, JSON.stringify(state, null, 2), { mode: 0o600 })
+    await rename(tmp, cfg.stateFile)
+  })
+  stateWrite = write.catch(error => console.error('bridge state write failed:', error.message))
+  return write
 }
 
 function newSessionId(chatId) {
@@ -1001,7 +1010,7 @@ async function initFeishu() {
       if (resp.config?.$return_headers) return { data: resp.data, headers: resp.headers }
       return resp.data
     })
-    log('Feishu SDK using proxy', cfg.proxy)
+    log('Feishu SDK using configured proxy')
   }
   const client = new lark.Client({
     appId: cfg.appId,
@@ -1140,12 +1149,17 @@ async function refreshGroupTitle(client, session) {
       groupSyncErrors.add(session.chatId)
       console.error('refresh group title failed:', session.chatId, error?.response?.data ?? error?.message ?? error)
     }
+    return ['ECONNREFUSED', 'ETIMEDOUT', 'ECONNRESET', 'ECONNABORTED'].includes(error.code)
   }
 }
 
 async function syncGroupTitles(client) {
-  const groups = Object.values(state.sessions).filter(s => s && s.chatType === 'group' && s.chatId)
-  await Promise.allSettled(groups.map(s => refreshGroupTitle(client, s)))
+  for (const session of Object.values(state.sessions)) {
+    if (session.chatType !== 'group' || !session.chatId) continue
+    const unavailable = await refreshGroupTitle(client, session)
+    // A proxy outage affects every group. Resume on the next pass.
+    if (unavailable) break
+  }
 }
 
 function dshHomeDir() {
@@ -1795,12 +1809,13 @@ async function callWebRemote(method, args) {
   const parsed = new URL(match[1])
   const origin = parsed.origin
   const token = match[2]
-  const login = await fetch(`${origin}/?token=${encodeURIComponent(token)}`, { redirect: 'manual' })
+  const login = await fetch(`${origin}/?token=${encodeURIComponent(token)}`, { redirect: 'manual', signal: AbortSignal.timeout(10000) })
   const cookie = (login.headers.get('set-cookie') ?? '').split(';')[0]
   if (!cookie) throw new Error(`web login failed (HTTP ${login.status})`)
   const rpcId = randomUUID()
   const response = await fetch(`${origin}/api/${method}`, {
     method: 'POST',
+    signal: AbortSignal.timeout(45000),
     headers: { 'content-type': 'application/json', cookie },
     body: JSON.stringify({ type: 'client-request', rpcId, method, payload: { args } }),
   })
@@ -1832,6 +1847,60 @@ async function attachSessionToWorkspace(session) {
   }
 }
 
+async function queryWebSession(sessionId, content, progress, call = callWebRemote) {
+  const state = await call('session/state', { request: { sessionId } })
+  if (!state.active || state.running || state.queue?.length || state.pendingInput?.length) {
+    throw new Error('该会话由其他实例占用或正在执行任务，请在 DSH Web 查看状态。')
+  }
+  const requestId = randomUUID()
+  const receipt = await call('session/prompt', {
+    request: { sessionId, requestId, content, mode: 'queue', clientTimeZone: cfg.timeZone },
+  })
+  if (!receipt?.accepted) throw new Error('DSH Web 未确认接收，请检查会话记录。')
+  let cursor = state.cursor
+  let pendingInput = false
+  while (true) {
+    const status = await call('session/wait', {
+      request: { sessionId, afterSeq: cursor, timeoutMs: 25000, maxMessages: 1 },
+    })
+    if (status.state.cursor > cursor) progress?.activity()
+    cursor = status.state.cursor
+    if (status.reason === 'idle') break
+    if (status.reason === 'input-required') {
+      if (!pendingInput) progress?.notice('请在 DSH Web 中处理待确认的请求。')
+      await sleep(10000)
+    }
+    pendingInput = status.reason === 'input-required'
+  }
+  // Page back to this prompt, even if another Web client started a later turn.
+  const pages = []
+  let beforeSeq
+  while (true) {
+    const page = await call('session/events', {
+      request: { address: { kind: 'session', sessionId }, throughSeq: cursor, beforeSeq, maxMessages: 64 },
+    })
+    const events = page.records.map(record => record.event).filter(event => event.seq > state.cursor)
+    const start = events.findIndex(event => event.type === 'user/message' && event.data.source?.rpcId === requestId)
+    if (start >= 0) {
+      pages.push(events.slice(start))
+      break
+    }
+    if (!page.hasMore || !events.length || events[0].seq >= beforeSeq) {
+      throw new Error('未能匹配本次请求，请在 DSH Web 查看会话记录。')
+    }
+    beforeSeq = events[0].seq
+    pages.push(events)
+  }
+  const turn = { messages: [], presented: [] }
+  for (const page of pages.reverse()) {
+    for (const event of page) {
+      collectTurnEvent(turn, event)
+      if (turn.turnEnd) return formatPromptOutcome(turn)
+    }
+  }
+  throw new Error('本次请求缺少结束事件，请在 DSH Web 检查任务状态。')
+}
+
 const backgroundTurns = new Map()
 
 function chatIdForSession(session) {
@@ -1855,26 +1924,21 @@ function ensureBackgroundTurn(client, sessionId) {
     messages: [],
     presented: [],
     progress: createProgressNotifier(client, chatId, footer, '定时任务 · 进度'),
-    chain: Promise.resolve(),
+    ready: undefined,
   }
   backgroundTurns.set(sessionId, bg)
-  bg.chain = sendCard(client, chatId, '定时任务开始执行，请稍候…', footer, { title: '定时任务 · 处理中', template: 'grey' })
+  bg.ready = sendCard(client, chatId, '定时任务开始执行，请稍候…', footer, { title: '定时任务 · 处理中', template: 'grey' })
     .catch(error => console.error('background card init failed:', error))
   return bg
 }
 
 async function finalizeBackgroundTurn(client, bg, turnEnd) {
-  const result = formatPromptOutcome({
-    messages: bg.messages,
-    presented: bg.presented,
-    turnEnd,
-    timedOut: false,
-  })
+  const result = formatPromptOutcome({ ...bg, turnEnd })
   const deliverables = collectDeliverables(result, result.text ?? '')
   const parsedFinal = extractCardDirective(prettifyLocalImageLinks(
     result.text || (deliverables.length > 0 ? '已生成交付文件。' : '(空响应)'),
   ))
-  const finalText = prepareFeishuMarkdown(parsedFinal.markdown)
+  const finalText = parsedFinal.markdown
   const header = result.ok
     ? {
         title: parsedFinal.header?.title || 'DeepSeek Harness · 定时推送',
@@ -1882,7 +1946,7 @@ async function finalizeBackgroundTurn(client, bg, turnEnd) {
       }
     : { title: '定时任务 · 处理失败', template: 'red' }
   await bg.progress.stop()
-  await bg.chain.catch(() => {})
+  await bg.ready
   await sendCard(client, bg.chatId, finalText, bg.footer, header)
   if (deliverables.length > 0) await sendDeliverables(client, bg.chatId, deliverables, bg.footer)
   bg.session.updatedAt = nowIso()
@@ -1890,41 +1954,27 @@ async function finalizeBackgroundTurn(client, bg, turnEnd) {
 }
 
 function setupBackgroundTurns(client) {
-  runtime.setObserver((message) => {
-    if (message.type !== 'event') return
-    const { sessionId, event } = message
-    if (!event) return
-    if (event.type === 'turn/start') {
-      ensureBackgroundTurn(client, sessionId)
-      return
-    }
-    if (event.type === 'assistant/message') {
-      const bg = ensureBackgroundTurn(client, sessionId)
-      if (!bg) return
-      const text = (event.data?.message?.content ?? [])
-        .filter(block => block.type === 'text' && typeof block.text === 'string')
-        .map(block => block.text)
-        .join('')
-        .trim()
-      if (!text) return
-      bg.messages.push(text)
-      bg.progress.update(text)
-      return
-    }
-    if (event.type === 'deliverables/presented') {
-      const bg = ensureBackgroundTurn(client, sessionId)
-      if (!bg) return
-      for (const file of event.data?.files ?? []) {
-        if (file && typeof file.path === 'string') bg.presented.push({ path: file.path, description: file.description })
+  runtime.setObserver(message => {
+    if (message.type === 'exit') {
+      for (const bg of backgroundTurns.values()) {
+        void finalizeBackgroundTurn(client, bg, { kind: 'error', error: message.error })
+          .catch(error => console.error('background exit notification failed:', error))
       }
+      backgroundTurns.clear()
       return
     }
+    const { sessionId, event } = message
+    // Only a durable schedule input can start a scheduled delivery. Late SDK
+    // output, command events and session restoration never create a new card.
+    if (event.type === 'user/message' && event.data.source?.kind === 'schedule') {
+      ensureBackgroundTurn(client, sessionId)
+    }
+    const bg = backgroundTurns.get(sessionId)
+    if (!bg) return
+    collectTurnEvent(bg, event)
     if (event.type === 'turn/end') {
-      const bg = backgroundTurns.get(sessionId)
-      if (!bg) return
       backgroundTurns.delete(sessionId)
-      bg.chain = bg.chain
-        .then(() => finalizeBackgroundTurn(client, bg, event.data?.reason))
+      return finalizeBackgroundTurn(client, bg, bg.turnEnd)
         .catch(error => console.error('background finalize failed:', error))
     }
   })
@@ -1971,28 +2021,19 @@ function isAllowed(openId, chatId) {
   return true
 }
 
-async function sendText(client, chatId, text) {
-  const chunks = splitText(text, 3000)
-  for (const chunk of chunks) {
-    let lastError
-    for (let attempt = 1; attempt <= 3; attempt += 1) {
-      try {
-        const res = await client.im.message.create({
-          params: { receive_id_type: 'chat_id' },
-          data: { receive_id: chatId, msg_type: 'text', content: JSON.stringify({ text: chunk }) },
-        })
-        if (res?.code !== undefined && res.code !== 0) {
-          lastError = new Error(`feishu send error code=${res.code} msg=${res.msg}`)
-        } else {
-          lastError = undefined
-          break
-        }
-      } catch (error) {
-        lastError = error
-      }
-      if (attempt < 3) await sleep(attempt * 500)
+// One logical message keeps its UUID across retries and ambiguous transport errors.
+async function sendMessage(client, chatId, msgType, content) {
+  const data = { receive_id: chatId, msg_type: msgType, content: JSON.stringify(content), uuid: randomUUID() }
+  for (let attempt = 1; attempt <= 3; attempt++) {
+    try {
+      const res = await client.im.message.create({ params: { receive_id_type: 'chat_id' }, data })
+      if (res?.code) throw new Error(`feishu ${msgType} error code=${res.code} msg=${res.msg}`)
+      return
+    } catch (error) {
+      const status = error.response?.status
+      if (attempt === 3 || (status >= 400 && status < 500 && status !== 429 && status !== 408)) throw error
+      await sleep(attempt * 500)
     }
-    if (lastError) console.error('[feishu send failed]', chatId, lastError.message)
   }
 }
 
@@ -2131,7 +2172,7 @@ function prepareFeishuMarkdown(markdown) {
 }
 
 function buildCard({ markdown, footer, header }) {
-  const content = prepareFeishuMarkdown(String(markdown ?? '').trim() || '(空响应)')
+  const content = String(markdown ?? '').trim() || '(空响应)'
   const elements = [{ tag: 'markdown', content }]
   if (footer) elements.push({ tag: 'note', elements: [{ tag: 'plain_text', content: footer }] })
   const card = { config: { wide_screen_mode: true }, elements }
@@ -2144,52 +2185,6 @@ function buildCard({ markdown, footer, header }) {
   return card
 }
 
-async function sendInteractiveCard(client, chatId, card, label = 'card') {
-  let lastError
-  for (let attempt = 1; attempt <= 3; attempt += 1) {
-    try {
-      const res = await client.im.message.create({
-        params: { receive_id_type: 'chat_id' },
-        data: { receive_id: chatId, msg_type: 'interactive', content: JSON.stringify(card) },
-      })
-      if (res?.code !== undefined && res.code !== 0) {
-        lastError = new Error(`feishu ${label} error code=${res.code} msg=${res.msg}`)
-      } else {
-        const messageId = res?.data?.message_id ?? res?.message_id ?? null
-        return { ok: true, messageId }
-      }
-    } catch (error) {
-      lastError = error
-    }
-    if (attempt < 3) await sleep(attempt * 500)
-  }
-  console.error(`[feishu ${label} send failed]`, chatId, errorDetailOf(lastError))
-  return { ok: false, messageId: null }
-}
-
-async function patchInteractiveCard(client, messageId, card) {
-  let lastError
-  for (let attempt = 1; attempt <= 3; attempt += 1) {
-    try {
-      const res = await client.im.message.patch({
-        path: { message_id: messageId },
-        data: { content: JSON.stringify(card) },
-      })
-      if (res?.code !== undefined && res.code !== 0) {
-        lastError = new Error(`feishu card patch error code=${res.code} msg=${res.msg}`)
-      } else {
-        return true
-      }
-    } catch (error) {
-      lastError = error
-    }
-    if (attempt < 3) await sleep(attempt * 500)
-  }
-  console.error('[feishu card patch failed]', messageId, errorDetailOf(lastError))
-  return false
-}
-
-/** Send markdown text as a Feishu interactive card; falls back to plain text on failure. */
 async function sendCard(client, chatId, markdown, footer, header) {
   const source = prepareFeishuMarkdown(String(markdown ?? '').trim() || '(空响应)')
   const chunks = splitText(source, 3000)
@@ -2197,98 +2192,76 @@ async function sendCard(client, chatId, markdown, footer, header) {
     const chunk = chunks[index]
     const footerText = footer && index === chunks.length - 1 ? footer : ''
     const card = buildCard({ markdown: chunk, footer: footerText, header })
-    const sent = await sendInteractiveCard(client, chatId, card, 'card')
-    if (!sent.ok) {
-      await sendText(client, chatId, footerText ? `${chunk}\n\n${footerText}` : chunk)
+    try {
+      await sendMessage(client, chatId, 'interactive', card)
+    } catch (error) {
+      // Only a definitive card validation rejection justifies a different message.
+      if (error.response?.status === 400) {
+        const text = footerText ? `${chunk}\n\n${footerText}` : chunk
+        await sendMessage(client, chatId, 'text', { text })
+          .catch(failure => console.error('Feishu text delivery failed:', errorDetailOf(failure)))
+      } else {
+        console.error('Feishu card delivery unconfirmed:', errorDetailOf(error))
+      }
     }
   }
 }
 
-/**
- * One evolving bot card per query: grey "处理中" status -> progress updates ->
- * blue final answer, patched in place via im.message.patch. Falls back to
- * separate cards if creation or patching fails.
- */
+/** Publish distinct tool stages and periodic liveness notices. Answer text belongs to the final delivery. */
 function createProgressNotifier(client, chatId, footer, title = '进度更新') {
-  let lastSentText = ''
-  let pendingText = ''
-  let lastSentAt = 0
-  let timer = null
-  let chain = Promise.resolve()
+  const started = Date.now()
+  const seen = new Set()
+  let lastSent = started
+  let lastActivity = started
+  let idleWarning = false
+  let pending = ''
+  let sending
+  let stopped = false
 
-  const flush = () => {
-    if (timer) {
-      clearTimeout(timer)
-      timer = null
-    }
-    if (!pendingText) return chain
-    const text = pendingText
-    pendingText = ''
-    if (!text || text === lastSentText) return chain
-    lastSentText = text
-    lastSentAt = Date.now()
-    chain = chain
-      .then(() => sendCard(client, chatId, text.slice(0, 3000), footer, { title, template: 'grey' }))
+  function notice(text) {
+    if (stopped || sending) return
+    lastSent = Date.now()
+    sending = sendCard(client, chatId, text, footer, { title, template: 'grey' })
       .catch(error => console.error('progress send failed:', error))
-    return chain
+      .finally(() => { sending = undefined })
   }
-
+  const timer = setInterval(() => {
+    if (sending) return
+    const now = Date.now()
+    const minutes = Math.floor((now - started) / 60000)
+    const idle = now - lastActivity
+    if (idle >= 600000 && !idleWarning) {
+      idleWarning = true
+      notice('已连续 10 分钟未收到任务活动，正在等待运行端更新。')
+    } else if (pending && now - lastSent >= 30000) {
+      seen.add(pending)
+      notice(`最近使用的工具：${pending}`)
+      pending = ''
+    } else if (now - lastSent >= 300000) {
+      const status = idle >= IDLE_CHECK_MS ? '正在等待运行端确认状态' : '仍在等待结果'
+      notice(`已等待 ${minutes} 分钟，${status}。`)
+    }
+  }, 30000)
+  timer.unref?.()
   return {
-    update(progressText) {
-      const shown = prettifyLocalImageLinks(progressText).trim()
-      if (!shown || shown === lastSentText) return
-      pendingText = shown
-      const wait = Math.max(0, 2500 - (Date.now() - lastSentAt))
-      if (wait === 0) {
-        void flush()
-      } else if (!timer) {
-        timer = setTimeout(() => { timer = null; void flush() }, wait)
-      }
+    activity() {
+      lastActivity = Date.now()
+      idleWarning = false
+    },
+    tool(name) {
+      const stage = String(name ?? '').trim().slice(0, 80)
+      pending = seen.has(stage) ? '' : stage
+    },
+    notice,
+    overdue() {
+      notice('任务已超过预计等待时间，将继续跟踪并发送最终结果。')
     },
     stop() {
-      if (timer) {
-        clearTimeout(timer)
-        timer = null
-      }
-      pendingText = ''
-      return chain
+      stopped = true
+      clearInterval(timer)
+      return sending ?? Promise.resolve()
     },
   }
-}
-
-function createLiveCard(client, chatId, footer) {
-  let messageId = null
-  let creationAttempted = false
-  let lastKey = ''
-  let chain = Promise.resolve()
-
-  function update({ title, template, markdown, footerText = footer }) {
-    const source = prepareFeishuMarkdown(String(markdown ?? '').trim() || '(空响应)')
-    const chunks = splitText(source, 3000)
-    const shown = chunks.length > 1 ? `${chunks[0]}\n…` : chunks[0]
-    const key = JSON.stringify([title, template, shown, footerText])
-    if (key === lastKey) return chain
-    lastKey = key
-    chain = chain.then(async () => {
-      const card = buildCard({ markdown: shown, footer: footerText, header: { title, template } })
-      if (messageId) {
-        if (await patchInteractiveCard(client, messageId, card)) return
-        messageId = null
-      }
-      if (!creationAttempted) {
-        creationAttempted = true
-        const sent = await sendInteractiveCard(client, chatId, card, 'status card')
-        if (sent.ok && sent.messageId) {
-          messageId = sent.messageId
-          return
-        }
-      }
-      await sendCard(client, chatId, shown, footerText, { title, template })
-    }).catch(error => console.error('live card update failed:', error))
-    return chain
-  }
-
-  return { update }
 }
 
 /** Rewrite absolute local Markdown links into plain text, since Feishu cannot load them. */
@@ -2360,23 +2333,19 @@ async function sendOneDeliverable(client, chatId, file) {
   if (!info.isFile()) return
   const ext = path.extname(file.path).toLowerCase()
   if (IMAGE_EXTENSIONS.has(ext) && info.size <= 10 * 1024 * 1024) {
+    let key
     try {
       const upload = await client.im.image.create({
         data: { image_type: 'message', image: createReadStream(file.path) },
       })
-      const key = upload?.image_key ?? upload?.data?.image_key
+      key = upload?.image_key ?? upload?.data?.image_key
       if (!key) throw new Error(`no image_key: ${JSON.stringify(upload).slice(0, 200)}`)
-      const sent = await client.im.message.create({
-        params: { receive_id_type: 'chat_id' },
-        data: { receive_id: chatId, msg_type: 'image', content: JSON.stringify({ image_key: key }) },
-      })
-      if (sent?.code !== undefined && sent.code !== 0) {
-        throw new Error(`feishu image send error code=${sent.code} msg=${sent.msg}`)
-      }
+      await sendMessage(client, chatId, 'image', { image_key: key })
       log('sent image deliverable', file.path)
       return
     } catch (error) {
-      console.error('image deliverable failed, falling back to file upload:', file.path, error?.message ?? error)
+      if (key) throw error
+      console.error('image upload failed, falling back to file:', error.message)
     }
   }
   const upload = await client.im.file.create({
@@ -2385,13 +2354,7 @@ async function sendOneDeliverable(client, chatId, file) {
   const key = upload?.file_key ?? upload?.data?.file_key
   if (!key) throw new Error(`no file_key: ${JSON.stringify(upload).slice(0, 200)}`)
   const msgType = feishuFileMessageType(file.path)
-  const sent = await client.im.message.create({
-    params: { receive_id_type: 'chat_id' },
-    data: { receive_id: chatId, msg_type: msgType, content: JSON.stringify({ file_key: key }) },
-  })
-  if (sent?.code !== undefined && sent.code !== 0) {
-    throw new Error(`feishu ${msgType} send error code=${sent.code} msg=${sent.msg}`)
-  }
+  await sendMessage(client, chatId, msgType, { file_key: key })
   log(`sent ${msgType} deliverable`, file.path)
 }
 
@@ -2833,9 +2796,9 @@ async function handleImmediateCommand(client, chatId, text, openId) {
       await sendCard(client, chatId, '当前还没有会话。直接发一条消息会自动创建，或发送 `/new [标题]` 新建会话群聊。')
       return true
     }
-    if (session.chatType === 'group' && session.chatId) await refreshGroupTitle(client, session).catch(() => {})
     const { index, total } = sessionSummary(session)
-    const running = [...sessionQueues.keys()].length
+    const active = new Set([...sessionQueues.keys(), ...backgroundTurns.keys()])
+    const running = active.size
     const totalSessions = sessionsOfChat(controlChatIdOf(chatId)).length
     const isArvinui = session.engine === 'arvinui'
     const lines = [
@@ -2843,7 +2806,7 @@ async function handleImmediateCommand(client, chatId, text, openId) {
       `- ID：\`${session.id}\``,
       `- 类型：${session.chatType === 'group' ? `群聊（\`${session.chatId}\`）` : '私聊'}`,
       `- 当前聊天：${isBoundGroupChat(chatId) ? '独立会话群聊' : '控制/私聊'}`,
-      `- 状态：${sessionQueues.has(session.id) ? '处理中' : '空闲'}`,
+      `- 状态：${active.has(session.id) ? '处理中' : '空闲'}`,
       `- 会话总数：${totalSessions}（运行中 ${running} 个）`,
       `- 引擎：${isArvinui ? 'Arvin UI' : 'DeepSeek Harness'}`,
     ]
@@ -2979,14 +2942,7 @@ async function handleImmediateCommand(client, chatId, text, openId) {
 async function handleMessage(client, data) {
   const message = data?.message
   const sender = data?.sender
-  log('feishu event received', JSON.stringify({
-    message_id: message?.message_id,
-    chat_id: message?.chat_id,
-    chat_type: message?.chat_type,
-    message_type: message?.message_type,
-    open_id: sender?.sender_id?.open_id,
-    text: typeof message?.content === 'string' ? message.content.slice(0, 120) : undefined,
-  }))
+  log('feishu event received', message?.message_id, message?.message_type)
   if (!message?.message_id || !message?.chat_id) {
     log('ignored malformed message event')
     return
@@ -3026,7 +2982,6 @@ async function handleMessage(client, data) {
       await sendCard(client, chatId, '当前群聊没有绑定会话，请发送 /new 新建会话。')
       return
     }
-    await refreshGroupTitle(client, session).catch(() => {})
   } else {
     session = await ensureActiveSession(chatId)
   }
@@ -3049,44 +3004,46 @@ async function handleMessage(client, data) {
     }
   }
   const footer = sessionFooter(session)
-  if (sessionQueues.has(session.id)) {
-    await sendCard(client, chatId, '当前会话还在处理上一条消息，这条消息已加入该会话队列，稍后按顺序处理。', footer)
+  const queued = sessionQueues.has(session.id)
+  let acknowledgement
+  if (queued) {
+    acknowledgement = sendCard(client, chatId, '已收到，上一条消息处理完后将按顺序执行。', footer)
+  } else if (!isCommand) {
+    acknowledgement = sendCard(client, chatId, '收到，正在处理，请稍候。', footer, {
+      title: isArvinui ? 'Arvin UI · 已收到' : '已收到',
+      template: 'grey',
+    })
   }
 
   await enqueue(session.id, async () => {
     let progress
     try {
       const blocks = [{ type: 'text', text }]
-      if (!isCommand) {
-        await sendCard(client, chatId, '收到，正在处理，请稍候。', footer, {
-          title: isArvinui ? 'Arvin UI · 已收到' : '已收到',
-          template: 'grey',
-        })
-      }
-      log('query', chatId, session.id, isArvinui ? '[arvinui]' : '', isCommand ? trimmed : trimmed.slice(0, 120))
+      log('query started', messageId, session.id, isArvinui ? 'arvinui' : 'dsh')
 
       progress = createProgressNotifier(client, chatId, footer, isArvinui ? 'Arvin UI · 进度更新' : '进度更新')
-      const onProgress = (progressText) => progress.update(progressText)
+      const allowWeb = cfg.webFallback && path.resolve(projectsHomeDir()) === path.resolve(dshHomeDir())
 
       const result = isArvinui
         ? await arvinui.sendPrompt(session.arvinuiSessionId, text, {
-            onProgress,
+            progress,
             timeoutMs: cfg.arvinuiTimeoutMs,
           })
         : await runtime.queryPrompt(session.id, blocks, cfg.timeoutMs, {
-            onProgress,
+            progress,
+            webQuery: allowWeb ? queryWebSession : undefined,
             title: session.title,
             cwd: session.cwd,
           })
-      await progress.stop()
+      await Promise.all([acknowledgement, progress.stop()])
       session.updatedAt = nowIso()
-      await saveState()
+      await saveState().catch(error => console.error('task metadata update failed:', error.message))
       if (!isArvinui) await attachSessionToWorkspace(session)
       const deliverables = isArvinui ? [] : collectDeliverables(result, result.text ?? '')
       const parsedFinal = extractCardDirective(prettifyLocalImageLinks(
         result.text || (deliverables.length > 0 ? '已生成交付文件。' : '(空响应)'),
       ))
-      const finalText = prepareFeishuMarkdown(parsedFinal.markdown)
+      const finalText = parsedFinal.markdown
       const arvinuiTitle = `Arvin UI · ${session.title}`.slice(0, 60)
       const defaultTitle = isArvinui
         ? (result.ok ? arvinuiTitle : 'Arvin UI · 处理失败')
@@ -3096,12 +3053,14 @@ async function handleMessage(client, data) {
         template: parsedFinal.header?.template || (result.ok ? 'blue' : 'red'),
       }
       await sendCard(client, chatId, finalText, footer, finalHeader)
+      log('query finished', messageId, session.id, result.ok ? 'completed' : 'failed')
       if (deliverables.length > 0) {
         await sendDeliverables(client, chatId, deliverables, footer)
       }
     } catch (error) {
       console.error('handle message failed:', error)
       const message = `处理失败：${error?.message ?? error}`
+      await acknowledgement
       if (progress) await progress.stop().catch(() => {})
       await sendCard(client, chatId, message, footer, { title: '处理失败', template: 'red' }).catch(() => {})
     }
@@ -3160,9 +3119,18 @@ async function main() {
   runtime.start().catch(error => console.error('dsh runtime warmup failed:', error))
 
   // Keep session titles in sync when the user renames a Feishu session group.
-  const titleTimer = setInterval(() => {
-    syncGroupTitles(client).catch(error => console.error('syncGroupTitles failed:', error))
-  }, 60000)
+  let syncing = false
+  const titleTimer = setInterval(async () => {
+    if (syncing) return
+    syncing = true
+    try {
+      await syncGroupTitles(client)
+    } catch (error) {
+      console.error('syncGroupTitles failed:', error)
+    } finally {
+      syncing = false
+    }
+  }, 300000)
   titleTimer.unref?.()
 
   const shutdown = async (signal) => {
@@ -3183,4 +3151,7 @@ if (IS_ENTRY) {
   })
 }
 
-export { DshRuntime, ArvinuiClient, cfg }
+export {
+  DshRuntime, ArvinuiClient, cfg, createProgressNotifier, sendCard, queryWebSession,
+  setupBackgroundTurns, runtime, state, handleMessage,
+}
