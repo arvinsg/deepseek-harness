@@ -8,10 +8,10 @@ const inbox = { title: '知识笔记', category: 'blog', topic: 'other', channel
 const channels = {
   news: { title: '科技早报' },
   blog: { title: '一手博客', doc: true },
-  cognition: { title: '每日认知', doc: true, category: 'blog', topic: 'other', channel: 'other' },
+  cognition: { title: '每日认知', folder: '认知', doc: true, category: 'blog', topic: 'other', channel: 'other' },
   course: { title: '深入学习', doc: true },
-  papers: { title: '论文周报', category: 'paper', topic: 'storage', channel: 'conference' },
-  github: { title: 'GitHub 热点', category: 'tool', topic: 'other', channel: 'github' },
+  papers: { title: '论文月报', folder: '论文', category: 'paper', topic: 'storage', channel: 'conference' },
+  github: { title: 'GitHub 周报', folder: 'GitHub', category: 'tool', topic: 'other', channel: 'github' },
   doc: { title: '飞书文档', doc: true },
   note: inbox,
   both: { ...inbox, doc: true },
@@ -391,7 +391,10 @@ function publicationId(account, delivery) {
 
 function notePath(job) {
   const suffix = job.id.slice(0, 10) + '.md'
-  if (!customKinds.has(job.kind)) return 'feeds/' + job.date + '-' + job.kind + '-' + suffix
+  if (!customKinds.has(job.kind)) {
+    const filename = job.date + '-' + job.kind + '-' + suffix
+    return path.posix.join('feeds', channels[job.kind].folder, filename)
+  }
   const slug = Array.from(job.title.replace(/[^\p{L}\p{N}_-]+/gu, '-')).slice(0, 42).join('').replace(/^-+|-+$/g, '')
   return 'inbox/' + job.date + '-' + (slug || 'note') + '-' + suffix
 }

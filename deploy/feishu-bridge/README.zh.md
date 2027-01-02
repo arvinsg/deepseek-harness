@@ -157,7 +157,7 @@ DSH_HOME=/path/to/.dsh-old \
 
 将 `ARVIN_BRAIN_GIT_DIR` 指向源码目录外的专用 Git 裸仓库，配置提交作者、具有写权限的 GitHub `origin`、已初始化的 `main` 分支和仓库专用部署密钥。每次推送基于远端最新版本，同一内容 ID 的笔记保留已有编辑，同名冲突会暂停投递，等待核对。未设置此项时，定时任务的 Markdown 保存在服务器 `notes/` 中。各台 Obsidian 设备分别从私有仓库拉取。
 
-`FEISHU_ALLOWED_OPEN_IDS` 中的用户可以说「整理成飞书文档」「保存到 Obsidian」「同时保存到飞书文档和知识库」，也可以用 `/doc`、`/note`、`/both`。绑定会话仅允许所有者发布。模型返回完整 Markdown 文章后，桥接服务向发起请求的聊天发送链接。手动笔记进入 `inbox/`，订阅文章进入 `feeds/`。新定时任务的提示词可用 `[ArvinBrain:doc]`、`[ArvinBrain:note]` 或 `[ArvinBrain:both]` 开头指定去向，任务 ID 映射优先。
+`FEISHU_ALLOWED_OPEN_IDS` 中的用户可以说「整理成飞书文档」「保存到 Obsidian」「同时保存到飞书文档和知识库」，也可以用 `/doc`、`/note`、`/both`。绑定会话仅允许所有者发布。模型返回完整 Markdown 文章后，桥接服务向发起请求的聊天发送链接。手动笔记进入 `inbox/`，订阅文章分栏保存到 `feeds/认知/`、`feeds/论文/` 和 `feeds/GitHub/`。新定时任务的提示词可用 `[ArvinBrain:doc]`、`[ArvinBrain:note]` 或 `[ArvinBrain:both]` 开头指定去向，任务 ID 映射优先。
 
 运行 `node --test bridge.test.mjs arvin-brain.test.mjs`，通过模拟服务验证发布与恢复。
 

@@ -87,7 +87,7 @@ for (const id of ['b', 'c', 'd']) {
   })
 }
 
-test('weekly destinations only produce local Markdown and preserve links', async t => {
+test('paper and GitHub digests only produce local Markdown and preserve links', async t => {
   const { brain, calls, notes } = await harness(t)
   for (const id of ['e','f']) await brain.publish(occurrence(id), group, content)
   const docs = await notes()
@@ -239,12 +239,16 @@ test('a failed push survives restart and does not recreate or reshare the docume
 
 test('old completed notes are pushed once without resending a scheduled receipt', async t => {
   const { brain, options, calls } = await harness(t)
-  await brain.publish(occurrence('c'), group, content)
+  for (const key of ['c', 'e', 'f']) await brain.publish(occurrence(key), group, content)
   const github = { publish: t.mock.fn(async () => 'https://github.com/example/notes') }
   const restarted = new ArvinBrain({ ...options, github })
   await restarted.sweep()
   await restarted.sweep()
-  assert.equal(github.publish.mock.callCount(), 1)
+  const paths = github.publish.mock.calls.map(call => call.arguments[1])
+  assert.equal(paths.length, 3)
+  for (const [kind, folder] of [['cognition', '认知'], ['papers', '论文'], ['github', 'GitHub']]) {
+    assert.ok(paths.some(name => name.startsWith('feeds/' + folder + '/2027-01-02-' + kind + '-')))
+  }
   assert.equal(calls.filter(c => c.name === 'message').length, 1)
 })
 
@@ -296,6 +300,13 @@ test('Git pushes add only new paths and preserve annotations after a lost receip
   const urls = await Promise.all([relative, 'feeds/auto.md'].map(name => github.publish(file, name, id)))
   assert.ok(urls[0].endsWith(encodeURIComponent('讨论.md')))
   assert.equal(remote('rev-list', '--count', 'main'), '3')
+  assert.equal(await github.publish(file, 'feeds/认知/auto.md', id), urls[1])
+  assert.equal(remote('rev-list', '--count', 'main'), '3')
+  await assert.rejects(github.publish(file, 'feeds/../bad.md', id), { code: 'INVALID_NOTE_PATH' })
+  const nested = 'feeds/论文/monthly.md'
+  const link = await github.publish(file, nested, id)
+  assert.ok(link.endsWith('feeds/' + encodeURIComponent('论文') + '/monthly.md'))
+  assert.equal(remote('show', 'main:' + nested), original.trimEnd())
   const base = remote('rev-parse', 'main')
   remote('read-tree', base)
   await writeFile(file, original + 'phone annotation')
