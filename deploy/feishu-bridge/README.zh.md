@@ -22,7 +22,7 @@
   ```
 
   可用模板对应飞书标题颜色（`blue`、`grey`、`red`、`green`、`yellow`、`orange`、`turquoise`、`wathet`、`violet`、`indigo`、`purple`、`carmine`）。
-- 定时任务（`schedule_create` / `schedule_edit`）向绑定的聊天发送开始通知和最终结果。
+- 定时任务默认发送开始通知和最终结果。ArvinBrain 可按任务指定新闻卡片、飞书文档、Obsidian 或双端阅读。
 - `/schedules` 列出当前实例 `DSH_HOME/storages/schedule.json` 中的任务。
 - 每个 DSH 会话可独立选择模型。`/models` 列出 SDK 运行时提供方目录中的模型，`/model <selector>` 切换当前会话的模型并持久化 `model/selection` 事件，`/model default` 恢复初始化时的模型路由。该功能使用 SDK RPC `models/list`、`session/selectModel` 和 `session/model`，恢复会话时保留已记录的模型选择。
 - 使用 `BRIDGE_ENV_FILE`、`BRIDGE_LOG_FILE`、`BRIDGE_STATE` 和 `DSH_HOME` 并行运行多个实例。
@@ -144,6 +144,18 @@ DSH_HOME=/path/to/.dsh-old \
 仅在与本地 DSH Web 服务共享会话存储的实例上设置 `DSH_WEB_FALLBACK=1`。当 Web 持有空闲会话的写锁时，桥接服务可向该 agent 提交普通请求并读取对应结果。此路径使用 Web 端 agent 的权限和模型。请在 Web 端处理审批请求。忙碌会话和原生命令需要在持有会话的实例中处理。此功能默认关闭。
 
 在本目录运行 `node --test bridge.test.mjs`，通过模拟服务验证消息发送与恢复。
+
+## ArvinBrain
+
+为每个机器人单独设置 `ARVIN_BRAIN_HOME`，指向仓库外的私有目录。在 `routes.json` 中写入 JSON 对象，把现有 DSH 定时任务 ID 映射到以下发布方式。修改映射后重启桥接服务。不同去向的任务应使用独立轮次。
+
+- `news` 直接向聊天发送手机简报。篇幅过长时，优先展示最多七条带链接的内容。
+- `blog` 和 `course` 发布飞书文档并发送阅读链接。`cognition` 同时创建 Obsidian 笔记。
+- `papers` 和 `github` 只发布 Markdown 笔记。生成正文时须提供可公开查阅的 HTTPS 来源。
+
+飞书应用需要创建、编辑文档、添加协作者和删除文件的权限。Markdown 转换权限可选。桥接服务为绑定群聊或所有者授予阅读权限。仅将记录为当前机器人创建且已满 90 天的文档移入回收站。私有 `jobs/` 记录保留待发布正文，重启后可继续重试。创建结果不明确时，先核对文档再修复对应 ID。发布完成后保留回执，移除排队正文。
+
+在工作站运行 `python3 arvin-pull.py --host HOST --remote REMOTE_NOTES --vault VAULT --state LEDGER`，通过已有 SSH 连接拉取远端 `notes/` 子目录。每个来源使用库外独立的接收记录文件。导入器仅向 `feeds/` 新增笔记，同一文件只导入一次，保留本地编辑。运行 `node --test bridge.test.mjs arvin-brain.test.mjs`，用模拟服务测试发布路径。
 
 ## 环境变量
 

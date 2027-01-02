@@ -19,6 +19,7 @@ import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 import readline from 'node:readline'
 import WebSocket from 'ws'
+import { ArvinBrain, matchDelivery } from './arvin-brain.mjs'
 
 const HERE = path.dirname(fileURLToPath(import.meta.url))
 const envFile = process.env.BRIDGE_ENV_FILE || path.join(HERE, '.env')
@@ -57,6 +58,7 @@ const cfg = {
   webFallback: process.env.DSH_WEB_FALLBACK === '1',
   autoApprove: (process.env.DSH_AUTO_APPROVE ?? '1') !== '0',
   stateFile: process.env.BRIDGE_STATE || path.join(HERE, 'state.json'),
+  brainDir: process.env.ARVIN_BRAIN_HOME,
   noProxy: process.env.DSH_NO_PROXY || 'localhost,127.0.0.1,::1,localaddress,localdomain.com,.internal',
   arvinuiBaseUrl: (process.env.ARVINUI_BASE_URL || '').replace(/\/+$/, ''),
   arvinuiToken: process.env.ARVINUI_TOKEN || '',
@@ -1902,6 +1904,7 @@ async function queryWebSession(sessionId, content, progress, call = callWebRemot
 }
 
 const backgroundTurns = new Map()
+const backgroundDeliveries = new Set()
 
 function chatIdForSession(session) {
   if (!session) return undefined
@@ -1909,7 +1912,7 @@ function chatIdForSession(session) {
   return session.controlChatId ?? session.chatId ?? undefined
 }
 
-function ensureBackgroundTurn(client, sessionId) {
+function ensureBackgroundTurn(client, sessionId, input, brain) {
   let bg = backgroundTurns.get(sessionId)
   if (bg) return bg
   const session = state.sessions[sessionId]
@@ -1917,23 +1920,44 @@ function ensureBackgroundTurn(client, sessionId) {
   const chatId = chatIdForSession(session)
   if (!chatId) return undefined
   const footer = sessionFooter(session)
+  const receipt = brain && matchDelivery(readSchedules(), brain.routes, sessionId, input)
   bg = {
     session,
+    receipt,
+    brain,
     chatId,
     footer,
     messages: [],
     presented: [],
-    progress: createProgressNotifier(client, chatId, footer, '定时任务 · 进度'),
+    progress: receipt ? undefined : createProgressNotifier(client, chatId, footer, '定时任务 · 进度'),
     ready: undefined,
   }
   backgroundTurns.set(sessionId, bg)
+  if (receipt) return bg
   bg.ready = sendCard(client, chatId, '定时任务开始执行，请稍候…', footer, { title: '定时任务 · 处理中', template: 'grey' })
     .catch(error => console.error('background card init failed:', error))
   return bg
 }
 
 async function finalizeBackgroundTurn(client, bg, turnEnd) {
+  await bg.progress?.stop()
+  await bg.ready
   const result = formatPromptOutcome({ ...bg, turnEnd })
+  const { receipt } = bg
+  if (receipt?.ambiguous) throw new Error('Multiple destinations in one scheduled turn, review before publishing')
+  if (receipt) {
+    if (result.ok && turnEnd?.kind === 'completed') {
+      await bg.brain.publish(receipt, bg.session, extractCardDirective(result.text).markdown)
+    } else {
+      console.error('ArvinBrain scheduled generation failed', receipt.kind, turnEnd?.kind)
+      if (!['papers', 'github'].includes(receipt.kind)) {
+        await sendCard(client, bg.chatId, '本次内容未生成完整，请稍后在原会话中重试。', bg.footer, { title: '生成失败', template: 'red' })
+      }
+    }
+    bg.session.updatedAt = nowIso()
+    await saveState()
+    return
+  }
   const deliverables = collectDeliverables(result, result.text ?? '')
   const parsedFinal = extractCardDirective(prettifyLocalImageLinks(
     result.text || (deliverables.length > 0 ? '已生成交付文件。' : '(空响应)'),
@@ -1945,20 +1969,24 @@ async function finalizeBackgroundTurn(client, bg, turnEnd) {
         template: parsedFinal.header?.template || 'blue',
       }
     : { title: '定时任务 · 处理失败', template: 'red' }
-  await bg.progress.stop()
-  await bg.ready
   await sendCard(client, bg.chatId, finalText, bg.footer, header)
   if (deliverables.length > 0) await sendDeliverables(client, bg.chatId, deliverables, bg.footer)
   bg.session.updatedAt = nowIso()
   await saveState()
 }
 
-function setupBackgroundTurns(client) {
+function setupBackgroundTurns(client, brain) {
+  const deliver = (bg, reason) => {
+    const pending = finalizeBackgroundTurn(client, bg, reason)
+      .catch(error => console.error('background finalize failed:', error.message))
+      .finally(() => backgroundDeliveries.delete(pending))
+    backgroundDeliveries.add(pending)
+    return pending
+  }
   runtime.setObserver(message => {
     if (message.type === 'exit') {
       for (const bg of backgroundTurns.values()) {
-        void finalizeBackgroundTurn(client, bg, { kind: 'error', error: message.error })
-          .catch(error => console.error('background exit notification failed:', error))
+        void deliver(bg, { kind: 'error', error: message.error })
       }
       backgroundTurns.clear()
       return
@@ -1967,15 +1995,14 @@ function setupBackgroundTurns(client) {
     // Only a durable schedule input can start a scheduled delivery. Late SDK
     // output, command events and session restoration never create a new card.
     if (event.type === 'user/message' && event.data.source?.kind === 'schedule') {
-      ensureBackgroundTurn(client, sessionId)
+      ensureBackgroundTurn(client, sessionId, event.data, brain)
     }
     const bg = backgroundTurns.get(sessionId)
     if (!bg) return
     collectTurnEvent(bg, event)
     if (event.type === 'turn/end') {
       backgroundTurns.delete(sessionId)
-      return finalizeBackgroundTurn(client, bg, bg.turnEnd)
-        .catch(error => console.error('background finalize failed:', error))
+      return deliver(bg, bg.turnEnd)
     }
   })
 }
@@ -2022,8 +2049,8 @@ function isAllowed(openId, chatId) {
 }
 
 // One logical message keeps its UUID across retries and ambiguous transport errors.
-async function sendMessage(client, chatId, msgType, content) {
-  const data = { receive_id: chatId, msg_type: msgType, content: JSON.stringify(content), uuid: randomUUID() }
+async function sendMessage(client, chatId, msgType, content, uuid = randomUUID()) {
+  const data = { receive_id: chatId, msg_type: msgType, content: JSON.stringify(content), uuid }
   for (let attempt = 1; attempt <= 3; attempt++) {
     try {
       const res = await client.im.message.create({ params: { receive_id_type: 'chat_id' }, data })
@@ -3077,7 +3104,29 @@ async function main() {
   await mkdir(path.join(cfg.workspace, 'inbox', 'feishu'), { recursive: true })
 
   const { lark, client, wsAgent, httpInstance } = await initFeishu()
-  setupBackgroundTurns(client)
+  let brain
+  let maintenance
+  if (cfg.brainDir) {
+    const routes = JSON.parse(await readFile(path.join(cfg.brainDir, 'routes.json'), 'utf8'))
+    brain = new ArvinBrain({
+      dir: cfg.brainDir, routes, client, timeZone: cfg.timeZone, account: cfg.appId,
+      send: (chat, card, uuid) => sendMessage(client, chat, 'interactive', card, uuid),
+    })
+    await brain.start()
+    log('ArvinBrain ready', Object.keys(routes).length, 'routes')
+    let sweeping = false
+    const sweep = async () => {
+      if (sweeping) return
+      sweeping = true
+      try { await brain.sweep() }
+      catch (error) { console.error('ArvinBrain maintenance failed:', error.message) }
+      finally { sweeping = false }
+    }
+    maintenance = setInterval(sweep, 300000)
+    maintenance.unref()
+    void sweep()
+  }
+  setupBackgroundTurns(client, brain)
 
   const eventDispatcher = new lark.EventDispatcher({}).register({
     'im.message.receive_v1': async (data) => {
@@ -3136,8 +3185,10 @@ async function main() {
   const shutdown = async (signal) => {
     log('shutting down on', signal)
     clearInterval(titleTimer)
+    clearInterval(maintenance)
     try { wsClient.close?.() } catch {}
     await runtime.shutdown().catch(() => {})
+    await Promise.allSettled([...backgroundDeliveries, ...(brain?.active.values() ?? [])])
     process.exit(0)
   }
   process.on('SIGINT', () => { shutdown('SIGINT') })

@@ -22,7 +22,7 @@ A self-hosted bridge that connects a Feishu (Lark) self-built app bot to a persi
   ```
 
   Supported templates are Feishu header colors (`blue`, `grey`, `red`, `green`, `yellow`, `orange`, `turquoise`, `wathet`, `violet`, `indigo`, `purple`, `carmine`).
-- Scheduled tasks (`schedule_create` / `schedule_edit`) send a start notification and a final result to the bound chat.
+- Scheduled tasks send start and result cards by default. ArvinBrain can route individual schedules to a news card, a Feishu document, Obsidian or both reading destinations.
 - `/schedules` lists the tasks stored in the current instance's `DSH_HOME/storages/schedule.json`.
 - Per-session DSH model selection: `/models` lists models from the SDK runtime provider catalog, `/model <selector>` switches the current session model and persists a `model/selection` event, and `/model default` restores the initialized route. SDK RPCs `models/list`, `session/selectModel`, and `session/model` back this feature; resumed sessions preserve their recorded model selection.
 - Multiple instances can run side by side using `BRIDGE_ENV_FILE`, `BRIDGE_LOG_FILE`, `BRIDGE_STATE`, and `DSH_HOME`.
@@ -144,6 +144,18 @@ Tool updates are sampled every 30 seconds and each tool name appears at most onc
 Set `DSH_WEB_FALLBACK=1` only on the instance sharing its session store with the local DSH Web server. When Web holds the write lock on an idle session, the bridge can submit an ordinary prompt to that agent and read the matching result. This path uses the Web agent's permissions and model. Answer approval requests in Web. Busy sessions and native commands require the owning instance. The default is disabled.
 
 Run `node --test bridge.test.mjs` in this directory to exercise delivery and recovery with simulated services.
+
+## ArvinBrain
+
+Set `ARVIN_BRAIN_HOME` to a private directory per bot outside the repository. Put a JSON object in `routes.json` mapping existing DSH schedule IDs to the following destinations. Restart the bridge after changing the map. Keep each destination in a separate scheduled turn.
+
+- `news` sends a mobile bulletin directly to the chat. Oversized briefs prioritize up to seven linked items.
+- `blog` and `course` publish Feishu documents and send a read link. `cognition` also creates an Obsidian note.
+- `papers` and `github` publish Markdown notes only. Include public HTTPS sources in the generated text.
+
+Feishu needs document creation, editing, collaborator and file deletion permissions. Markdown conversion is optional. The bridge grants view access to the bound group or owner. Only documents recorded as created by this bot are sent to the recycle bin after 90 days. Private `jobs/` records retain pending content for retries, including across restarts. If creation has an unknown outcome, check the document before reconciling its ID. The bridge keeps completed delivery receipts and removes the queued body.
+
+Run `python3 arvin-pull.py --host HOST --remote REMOTE_NOTES --vault VAULT --state LEDGER` on the workstation to pull from the remote `notes/` subdirectory over an existing SSH connection. Use a separate ledger outside the vault for each source. The importer adds files under `feeds/` once and leaves local edits intact. Run `node --test bridge.test.mjs arvin-brain.test.mjs` to test the routes with simulated services.
 
 ## Environment variables
 

@@ -6,8 +6,8 @@
   en: 5ed389255ef4d1c0
   zh: d1b60d1dc0381542
 /feishu-deepseek-harness-dsh-bridge/features:
-  en: 8448db6cc6fb1d1d
-  zh: 7c4f328135901e94
+  en: 4c15e64660472391
+  zh: b487771783fd5b4b
 /feishu-deepseek-harness-dsh-bridge/repository-layout:
   en: e0b878e218330b9f
   zh: 174654625b6b6cd9
@@ -29,6 +29,9 @@
 /feishu-deepseek-harness-dsh-bridge/delivery-and-long-tasks:
   en: a2f516e808cacbbd
   zh: e7e90eb2a2a5c3b0
+/feishu-deepseek-harness-dsh-bridge/arvinbrain:
+  en: 32347dbc3c54d57d
+  zh: 8412d9b1ab68c203
 /feishu-deepseek-harness-dsh-bridge/environment-variables:
   en: 074578e7846b2d6e
   zh: f47fa1f61cb062a9
