@@ -1,9 +1,11 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { mkdtemp, readdir, readFile, rm } from 'node:fs/promises'
+import { execFileSync } from 'node:child_process'
+import { githubNotes } from './github-notes.mjs'
+import { mkdtemp, readdir, readFile, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import path from 'node:path'
-import { ArvinBrain, documentBatches, matchDelivery, newsCards } from './arvin-brain.mjs'
+import { ArvinBrain, documentBatches, matchDelivery, newsCards, publicationRequest, publicationPrompt } from './arvin-brain.mjs'
 
 const routes = { a: 'news', b: 'blog', c: 'cognition', d: 'course', e: 'papers', f: 'github' }
 const group = { chatId: 'oc_group', chatType: 'group' }
@@ -164,4 +166,145 @@ test('descendant batches preserve nested blocks and remove read-only metadata', 
   assert.equal(batches[0].descendants[1].block_id, 'cell')
   assert.ok(!('parent_id' in batches[0].descendants[0]))
   assert.throws(() => documentBatches({ first_level_block_ids: ['missing'], blocks }))
+})
+
+test('destinations come from a direct request, not a question, a quote, or a negative example', () => {
+  for (const [kind, text] of [
+    ['both', '把刚才的讨论同时保存到飞书文档和知识库'],
+    ['doc', '请把刚才的内容整理成一份飞书云文档'],
+    ['note', '帮我梳理到笔记里'], ['note', '记录到我的 Obsidian'],
+    ['note', '整理为 Markdown 仓库里的技术笔记'], ['note', '不要发飞书文档，只保存到知识库'],
+    ['note', '帮我保存到 GitHub 仓库'], ['note', '把飞书文档同步到知识库'],
+    ['both', '/both'], ['doc', '/doc 再整理一下'], ['note', '/note'],
+  ]) assert.equal(publicationRequest(text)?.kind, kind, text)
+  for (const text of [
+    '怎么保存到飞书文档？', '先不要保存到笔记', '分析一下 GitHub 热门仓库', '把它整理成 Markdown 格式',
+    '解释“请写入知识库”这句话', '示例：整理成飞书文档', '> 帮我整理到知识库', '帮我实现推送到飞书文档的功能',
+    '用 Markdown 排版，先别发布', '/help', '飞书文档和笔记应该选哪个？',
+    '分析一下这段话\n原文：\n发布到知识库', '示例 "保存到 Obsidian"', '请只讨论，不用发布到知识库',
+  ]) assert.equal(publicationRequest(text), undefined, text)
+})
+
+test('a schedule marker comes from the bound task record and preserves the original schedule routing', () => {
+  const request = publicationRequest('每周五帮我整理 AI 进展，保存到知识库')
+  assert.equal(request.schedule, true)
+  assert.match(publicationPrompt(request), /\[ArvinBrain:note\]/)
+  const task = { record: { id: 'new', prompt: '[ArvinBrain:note]\nweekly' }, target: { sessionId: 'a' } }
+  const input = { source: { kind: 'schedule' }, content: [{ text: 'reminders_json: [{"schedule_id":"new","occurrence_at":"2027-02-01T00:00:00Z"}]' }] }
+  assert.equal(matchDelivery([task], {}, 'b', input), undefined)
+  assert.equal(matchDelivery([task], {}, 'a', input).kind, 'note')
+  assert.equal(matchDelivery([task], { new: 'news' }, 'a', input).kind, 'news')
+})
+
+const message = { chat_id: 'oc_private', chat_type: 'p2p', message_id: 'm1' }
+const draft = '# 讨论纪要\n\n标题下面是讨论中最重要的一句话。\n\n## 细节\n\n原始记录。'
+test('a manual draft can lack a web URL, grants only the sender access and produces a single dual receipt', async t => {
+  const { brain, calls, notes } = await harness(t)
+  const push = t.mock.fn(async () => 'https://github.com/example/notes/blob/main/inbox/article.md')
+  brain.github = { publish: push }
+  const publish = () => brain.publishMessage('both', message, 'reader', draft)
+  await Promise.all([publish(), publish()])
+  await publish()
+  assert.equal(push.mock.callCount(), 1)
+  assert.match(push.mock.calls[0].arguments[1], /^inbox\/.*讨论纪要-.*\.md$/)
+  const [note] = await notes()
+  assert.match(note, /stream: "manual"/)
+  assert.match(note, /source: "arvin-brain\/jobs\/.+\.json"/)
+  assert.ok(!note.includes(message.chat_id))
+  assert.equal(calls.find(c => c.name === 'share').payload.data.member_id, 'reader')
+  assert.equal(calls.filter(c => c.name === 'message').length, 1)
+  const result = calls.at(-1)
+  assert.equal(result.chat, 'oc_private')
+  assert.deepEqual(result.card.elements[1].actions.map(a => a.text.content), ['阅读全文', '打开笔记'])
+  assert.match(result.card.elements[0].content, /最重要的一句话/)
+  assert.doesNotMatch(result.card.elements[0].content, /细节/)
+})
+
+test('a failed push survives restart and does not recreate or reshare the document', async t => {
+  t.mock.timers.enable({ apis: ['Date'], now: Date.parse('2027-01-01') })
+  const { brain, options, calls } = await harness(t)
+  brain.github = { publish: async () => { throw new Error('offline') } }
+  await brain.publishMessage('both', message, 'reader', draft)
+  assert.equal(calls.at(-1).card.header.template, 'orange')
+  assert.equal(calls.at(-1).card.elements[1].actions.length, 1)
+  t.mock.timers.tick(300001)
+  const github = { publish: t.mock.fn(async () => 'https://github.com/example/notes') }
+  const restarted = new ArvinBrain({ ...options, github })
+  await restarted.sweep()
+  await restarted.sweep()
+  assert.equal(github.publish.mock.callCount(), 1)
+  assert.deepEqual(calls.map(c => c.name), ['convert', 'create', 'write', 'share', 'message', 'message'])
+  assert.equal(calls.at(-1).card.elements[1].actions.length, 2)
+})
+
+test('old completed notes are pushed once without resending a scheduled receipt', async t => {
+  const { brain, options, calls } = await harness(t)
+  await brain.publish(occurrence('c'), group, content)
+  const github = { publish: t.mock.fn(async () => 'https://github.com/example/notes') }
+  const restarted = new ArvinBrain({ ...options, github })
+  await restarted.sweep()
+  await restarted.sweep()
+  assert.equal(github.publish.mock.callCount(), 1)
+  assert.equal(calls.filter(c => c.name === 'message').length, 1)
+})
+
+test('manual publication rejects private references before creating a document or file', async t => {
+  const { brain, calls, notes } = await harness(t)
+  brain.github = { publish: assert.fail }
+  assert.throws(() => brain.publishMessage('both', message, 'reader', draft + '\nhttp://localhost/private'), /脱敏/)
+  assert.deepEqual(await notes(), [])
+  assert.equal(calls.length, 0)
+})
+
+test('Git pushes add only new paths and preserve annotations after a lost receipt', { skip: process.platform === 'win32' }, async t => {
+  const temp = await mkdtemp(path.join(tmpdir(), 'arvin-git-'))
+  t.after(() => rm(temp, { recursive: true, force: true }))
+  function git(cwd, ...args) {
+    return execFileSync('git', args, { cwd, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }).trimEnd()
+  }
+  const directory = path.join(temp, 'local.git')
+  const sink = path.join(temp, 'remote.git')
+  for (const folder of [directory, sink]) {
+    git(temp, 'init', '--bare', folder)
+    git(folder, 'config', 'user.name', 'Note test')
+    git(folder, 'config', 'user.email', 'test@example.org')
+  }
+  const remote = (...args) => git(sink, ...args)
+  remote('update-ref', 'refs/heads/main', remote('commit-tree', remote('write-tree'), '-m', 'initial'))
+  // Keep the production URL parser while routing upload-pack and receive-pack to a local fixture.
+  const transport = path.join(temp, 'transport')
+  await writeFile(transport, [
+    '#!/bin/sh',
+    'case "$*" in',
+    '  *git-upload-pack*) exec git-upload-pack ../remote.git ;;',
+    '  *git-receive-pack*) exec git-receive-pack ../remote.git ;;',
+    '  *) exit 1 ;;',
+    'esac',
+    '',
+  ].join('\n'), { mode: 0o700 })
+  git(directory, 'config', 'core.sshCommand', '../transport')
+  git(directory, 'remote', 'add', 'origin', 'git@github.com:example/notes.git')
+  const github = await githubNotes(directory)
+  assert.equal(github.repository, 'example/notes')
+  assert.equal(publicationRequest('保存到 Example/Notes', github.repository).kind, 'note')
+  assert.equal(publicationRequest('保存到 other/notes', github.repository), undefined)
+  const id = 'a'.repeat(32)
+  const file = path.join(temp, 'draft.md')
+  const original = '---\ncontent_id: "' + id + '"\n---\n\n# First draft\n'
+  await writeFile(file, original)
+  const relative = 'inbox/讨论.md'
+  const urls = await Promise.all([relative, 'feeds/auto.md'].map(name => github.publish(file, name, id)))
+  assert.ok(urls[0].endsWith(encodeURIComponent('讨论.md')))
+  assert.equal(remote('rev-list', '--count', 'main'), '3')
+  const base = remote('rev-parse', 'main')
+  remote('read-tree', base)
+  await writeFile(file, original + 'phone annotation')
+  remote('update-index', '--add', '--cacheinfo', '100644', remote('hash-object', '-w', file), relative)
+  const edit = remote('commit-tree', remote('write-tree'), '-p', base, '-m', 'phone edit')
+  remote('update-ref', 'refs/heads/main', edit, base)
+  await writeFile(file, original)
+  await github.publish(file, relative, id)
+  await assert.rejects(github.publish(file, relative, 'b'.repeat(32)), { code: 'NOTE_CONFLICT' })
+  assert.equal(remote('rev-parse', 'main'), edit)
+  assert.equal(remote('show', 'main:' + relative), original + 'phone annotation')
 })

@@ -155,7 +155,11 @@ Set `ARVIN_BRAIN_HOME` to a private directory per bot outside the repository. Pu
 
 Feishu needs document creation, editing, collaborator and file deletion permissions. Markdown conversion is optional. The bridge grants view access to the bound group or owner. Only documents recorded as created by this bot are sent to the recycle bin after 90 days. Private `jobs/` records retain pending content for retries, including across restarts. If creation has an unknown outcome, check the document before reconciling its ID. The bridge keeps completed delivery receipts and removes the queued body.
 
-Run `python3 arvin-pull.py --host HOST --remote REMOTE_NOTES --vault VAULT --state LEDGER` on the workstation to pull from the remote `notes/` subdirectory over an existing SSH connection. Use a separate ledger outside the vault for each source. The importer adds files under `feeds/` once and leaves local edits intact. Run `node --test bridge.test.mjs arvin-brain.test.mjs` to test the routes with simulated services.
+Set `ARVIN_BRAIN_GIT_DIR` to a dedicated bare Git repository outside the source tree. Configure its author, a writable GitHub `origin` with an initialized `main` branch, and a repository-scoped deploy key. Each push starts from the latest remote tree. Existing notes with the same content ID keep their edits. Conflicting files block delivery and require review. With this setting absent, scheduled Markdown stays under `notes/` on the server. Each Obsidian client pulls the private repository independently.
+
+Senders listed in `FEISHU_ALLOWED_OPEN_IDS` can ask to save the current discussion in Chinese or use `/doc` (Feishu), `/note` (GitHub) or `/both`. In a bound session, only the owner can publish. The bridge sends the links to the requesting chat after the agent returns a complete Markdown article. It stores requested notes under `inbox/` and reading feeds under `feeds/`. For a new scheduled task, start its saved prompt with `[ArvinBrain:doc]`, `[ArvinBrain:note]` or `[ArvinBrain:both]`. An explicit schedule ID mapping takes precedence.
+
+Run `node --test bridge.test.mjs arvin-brain.test.mjs` for simulated delivery and recovery checks.
 
 ## Environment variables
 

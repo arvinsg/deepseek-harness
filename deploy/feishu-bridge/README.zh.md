@@ -155,7 +155,11 @@ DSH_HOME=/path/to/.dsh-old \
 
 飞书应用需要创建、编辑文档、添加协作者和删除文件的权限。Markdown 转换权限可选。桥接服务为绑定群聊或所有者授予阅读权限。仅将记录为当前机器人创建且已满 90 天的文档移入回收站。私有 `jobs/` 记录保留待发布正文，重启后可继续重试。创建结果不明确时，先核对文档再修复对应 ID。发布完成后保留回执，移除排队正文。
 
-在工作站运行 `python3 arvin-pull.py --host HOST --remote REMOTE_NOTES --vault VAULT --state LEDGER`，通过已有 SSH 连接拉取远端 `notes/` 子目录。每个来源使用库外独立的接收记录文件。导入器仅向 `feeds/` 新增笔记，同一文件只导入一次，保留本地编辑。运行 `node --test bridge.test.mjs arvin-brain.test.mjs`，用模拟服务测试发布路径。
+将 `ARVIN_BRAIN_GIT_DIR` 指向源码目录外的专用 Git 裸仓库，配置提交作者、具有写权限的 GitHub `origin`、已初始化的 `main` 分支和仓库专用部署密钥。每次推送基于远端最新版本，同一内容 ID 的笔记保留已有编辑，同名冲突会暂停投递，等待核对。未设置此项时，定时任务的 Markdown 保存在服务器 `notes/` 中。各台 Obsidian 设备分别从私有仓库拉取。
+
+`FEISHU_ALLOWED_OPEN_IDS` 中的用户可以说「整理成飞书文档」「保存到 Obsidian」「同时保存到飞书文档和知识库」，也可以用 `/doc`、`/note`、`/both`。绑定会话仅允许所有者发布。模型返回完整 Markdown 文章后，桥接服务向发起请求的聊天发送链接。手动笔记进入 `inbox/`，订阅文章进入 `feeds/`。新定时任务的提示词可用 `[ArvinBrain:doc]`、`[ArvinBrain:note]` 或 `[ArvinBrain:both]` 开头指定去向，任务 ID 映射优先。
+
+运行 `node --test bridge.test.mjs arvin-brain.test.mjs`，通过模拟服务验证发布与恢复。
 
 ## 环境变量
 

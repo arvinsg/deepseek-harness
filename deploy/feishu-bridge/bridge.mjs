@@ -19,7 +19,8 @@ import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 import readline from 'node:readline'
 import WebSocket from 'ws'
-import { ArvinBrain, matchDelivery } from './arvin-brain.mjs'
+import { ArvinBrain, matchDelivery, publicationPrompt, publicationRequest } from './arvin-brain.mjs'
+import { githubNotes } from './github-notes.mjs'
 
 const HERE = path.dirname(fileURLToPath(import.meta.url))
 const envFile = process.env.BRIDGE_ENV_FILE || path.join(HERE, '.env')
@@ -59,6 +60,7 @@ const cfg = {
   autoApprove: (process.env.DSH_AUTO_APPROVE ?? '1') !== '0',
   stateFile: process.env.BRIDGE_STATE || path.join(HERE, 'state.json'),
   brainDir: process.env.ARVIN_BRAIN_HOME,
+  notesGitDir: process.env.ARVIN_BRAIN_GIT_DIR,
   noProxy: process.env.DSH_NO_PROXY || 'localhost,127.0.0.1,::1,localaddress,localdomain.com,.internal',
   arvinuiBaseUrl: (process.env.ARVINUI_BASE_URL || '').replace(/\/+$/, ''),
   arvinuiToken: process.env.ARVINUI_TOKEN || '',
@@ -725,7 +727,7 @@ function formatPromptOutcome({ messages, presented, turnEnd }) {
     if (files.length > 0) return { text: '已生成交付文件。', ok: true, presented: files }
     return { text: '(模型没有返回文本内容)', ok: false, presented: files }
   }
-  return { text: finishNote(last, turnEnd?.kind), ok: true, presented: files }
+  return { text: finishNote(last, turnEnd?.kind), ok: true, presented: files, complete: turnEnd?.kind === 'completed' }
 }
 
 function finishNote(text, finishKind) {
@@ -969,6 +971,15 @@ const HELP_TEXT = [
   '',
   '直接发消息即可开始分析。通过 `/new` 创建的会话会有独立的飞书群聊（群名 = 会话名）。',
   '发送图片/文件会下载到工作目录；生成的文件/图片会自动发回。',
+  ...(cfg.brainDir ? [
+    '',
+    '**整理当前讨论**',
+    '- 「整理成飞书文档」或 /doc，文档保留 90 天',
+    ...(cfg.notesGitDir ? [
+      '- 「保存到 Obsidian」或 /note，写入 GitHub 笔记库',
+      '- 「同时保存到飞书文档和知识库」或 /both',
+    ] : []),
+  ] : []),
   '',
   '**会话命令**',
   '- `/new [标题]` 新建一个会话群聊并切换过去',
@@ -2071,9 +2082,14 @@ function errorDetailOf(error) {
 
 /** Wrap bare http(s) URLs in Markdown links while leaving fenced code blocks untouched. */
 function linkifyBareUrls(markdown) {
-  return String(markdown ?? '').split(/(```[\s\S]*?```)/g).map((part, index) => {
-    if (index % 2 === 1) return part
-    return part.replace(/(^|[^(!\["'<])(https?:\/\/[^\s<>()\]]+)/g, (match, prefix, url) => `${prefix}[${url}](${url})`)
+  const protectedParts = /(\x60{3}[\s\S]*?\x60{3}|~~~[\s\S]*?~~~|\x60[^\x60\n]+\x60|!?\[[^\]\n]*\]\([^\n)]+\))/g
+  return markdown.split(protectedParts).map((part, index) => {
+    if (index % 2) return part
+    return part.replace(/(^|[^(!\["'<])(https?:\/\/[^\s<>()\]，。！？；、]+)/g, (_, prefix, url) => {
+      const href = url.replace(/[.,;!?]+$/, '')
+      const label = href.length > 64 ? href.split('/')[2] : href
+      return prefix + '[' + label + '](' + href + ')' + url.slice(href.length)
+    })
   }).join('')
 }
 
@@ -2100,12 +2116,17 @@ function formatMarkdownTable(lines) {
   const out = []
   for (const cells of data) {
     if (!cells.some(Boolean)) continue
-    const first = cells[0] || ''
+    const first = (cells[0] || '').replace(/\*\*/g, '')
     const rest = cells.slice(1).map((cell, index) => {
-      const key = header[index + 1]?.trim()
+      if (!cell) return ''
+      const key = header[index + 1]?.replace(/\*\*/g, '').trim()
       return key ? `${key}：${cell}` : cell
     }).filter(Boolean)
-    if (first && rest.length) out.push(`- **${first}**：${rest.join('；')}`)
+    if (rest.length > 1 || rest.join('').length > 60) {
+      if (out.length) out.push('')
+      if (first) out.push('**' + first + '**')
+      out.push(...rest.map(value => '- ' + value))
+    } else if (first && rest.length) out.push(`- **${first}**：${rest.join('；')}`)
     else if (first) out.push(`- **${first}**`)
     else if (rest.length) out.push(`- ${rest.join('；')}`)
   }
@@ -2146,15 +2167,19 @@ function formatFeishuMarkdown(markdown) {
       if (i + 1 < lines.length && lines[i + 1].trim() !== '') out.push('')
       continue
     }
+    if (/^\s*(?:---+|\*\*\*+)\s*$/.test(line)) {
+      out.push('')
+      continue
+    }
     const heading = /^\s{0,3}(#{1,6})\s+(.+?)\s*#*\s*$/.exec(line)
     if (heading) {
       const level = heading[1].length
-      const title = heading[2].trim()
+      const title = heading[2].replace(/\*\*/g, '').trim()
       if (!title) {
         out.push('')
         continue
       }
-      const prefix = level <= 1 ? '▊ ' : level === 2 ? '▍ ' : '· '
+      const prefix = level > 2 ? '· ' : ''
       if (out.length && out[out.length - 1].trim() !== '') out.push('')
       out.push(`**${prefix}${title}**`)
       if (i + 1 < lines.length && lines[i + 1].trim() !== '') out.push('')
@@ -2217,7 +2242,8 @@ async function sendCard(client, chatId, markdown, footer, header) {
   const chunks = splitText(source, 3000)
   for (let index = 0; index < chunks.length; index += 1) {
     const chunk = chunks[index]
-    const footerText = footer && index === chunks.length - 1 ? footer : ''
+    const page = chunks.length > 1 ? (index + 1) + ' / ' + chunks.length : ''
+    const footerText = [page, index === chunks.length - 1 && footer].filter(Boolean).join(' · ')
     const card = buildCard({ markdown: chunk, footer: footerText, header })
     try {
       await sendMessage(client, chatId, 'interactive', card)
@@ -2403,18 +2429,35 @@ async function sendDeliverables(client, chatId, files, footer) {
   }
 }
 
+/** Split at paragraph or line boundaries and balance fenced code on every card. */
 function splitText(text, size) {
-  const out = []
-  let s = String(text ?? '')
-  if (!s) return ['']
-  while (s.length > size) {
-    let cut = s.lastIndexOf('\n', size)
-    if (cut < size * 0.5) cut = size
-    out.push(s.slice(0, cut))
-    s = s.slice(cut).replace(/^\n+/, '')
+  if (text.length <= size) return [text]
+  const chunks = []
+  let remaining = text
+  let opening = ''
+  while (remaining) {
+    const prefix = opening ? opening + '\n' : ''
+    const room = size - prefix.length - 5
+    let cut = remaining.length
+    if (cut > room) {
+      cut = remaining.lastIndexOf('\n\n', room)
+      if (cut < room / 2) cut = remaining.lastIndexOf('\n', room)
+      if (cut < 1) {
+        cut = room
+        const link = remaining.lastIndexOf('[', cut)
+        if (link > 0 && /^\[[^\]\n]+\]\([^\n)]+\)/.exec(remaining.slice(link))?.[0].length > cut - link) cut = link
+        if (/[\uD800-\uDBFF]/.test(remaining[cut - 1])) cut--
+      }
+    }
+    const piece = remaining.slice(0, cut)
+    for (const fence of piece.matchAll(/^[ \t]{0,3}(\x60{3}|~~~)(.*)$/gm)) {
+      if (!opening) opening = fence[0].trim().slice(0, 80)
+      else if (opening.startsWith(fence[1])) opening = ''
+    }
+    chunks.push(prefix + piece + (opening ? '\n' + opening.slice(0, 3) : ''))
+    remaining = remaining.slice(cut).replace(opening ? /^\n/ : /^\n+/, '')
   }
-  out.push(s)
-  return out
+  return chunks
 }
 
 function extractPostText(contentObj) {
@@ -2966,7 +3009,7 @@ async function handleImmediateCommand(client, chatId, text, openId) {
   return false
 }
 
-async function handleMessage(client, data) {
+async function handleMessage(client, data, brain) {
   const message = data?.message
   const sender = data?.sender
   log('feishu event received', message?.message_id, message?.message_type)
@@ -3013,9 +3056,18 @@ async function handleMessage(client, data) {
     session = await ensureActiveSession(chatId)
   }
 
+  const canPublish = brain && openId && cfg.allowedOpenIds.includes(openId) &&
+    (!session.ownerOpenId || session.ownerOpenId === openId) &&
+    (message.message_type === 'text' || message.message_type === 'post')
+  const publication = canPublish ? publicationRequest(text, brain.github?.repository) : undefined
+  if (publication && publication.kind !== 'doc' && !brain.github) {
+    await sendCard(client, chatId, '当前机器人尚未配置 GitHub 笔记库。')
+    return
+  }
+  const prompt = publication ? publicationPrompt(publication) : text
   const trimmed = text.trim()
   const isArvinui = session.engine === 'arvinui'
-  const isCommand = trimmed.startsWith('/') && !isArvinui
+  const isCommand = trimmed.startsWith('/') && !isArvinui && !publication
   if (session.titleAuto && !isCommand) {
     const title = autoTitle(text)
     if (title) {
@@ -3045,14 +3097,14 @@ async function handleMessage(client, data) {
   await enqueue(session.id, async () => {
     let progress
     try {
-      const blocks = [{ type: 'text', text }]
+      const blocks = [{ type: 'text', text: prompt }]
       log('query started', messageId, session.id, isArvinui ? 'arvinui' : 'dsh')
 
       progress = createProgressNotifier(client, chatId, footer, isArvinui ? 'Arvin UI · 进度更新' : '进度更新')
       const allowWeb = cfg.webFallback && path.resolve(projectsHomeDir()) === path.resolve(dshHomeDir())
 
       const result = isArvinui
-        ? await arvinui.sendPrompt(session.arvinuiSessionId, text, {
+        ? await arvinui.sendPrompt(session.arvinuiSessionId, prompt, {
             progress,
             timeoutMs: cfg.arvinuiTimeoutMs,
           })
@@ -3066,6 +3118,17 @@ async function handleMessage(client, data) {
       session.updatedAt = nowIso()
       await saveState().catch(error => console.error('task metadata update failed:', error.message))
       if (!isArvinui) await attachSessionToWorkspace(session)
+      if (publication && !publication.schedule && result.ok) {
+        const article = extractCardDirective(result.text).markdown.trim()
+        if ((isArvinui || result.complete) && /^# [^\n]+\n\s*\S/.test(article)) {
+          await brain.publishMessage(publication.kind, message, openId, article)
+          log('publication handled', messageId, publication.kind)
+          return
+        }
+        await sendCard(client, chatId, article || '请补充想要整理的内容。', footer,
+          { title: '尚未发布 · 请确认内容', template: 'orange' })
+        return
+      }
       const deliverables = isArvinui ? [] : collectDeliverables(result, result.text ?? '')
       const parsedFinal = extractCardDirective(prettifyLocalImageLinks(
         result.text || (deliverables.length > 0 ? '已生成交付文件。' : '(空响应)'),
@@ -3110,6 +3173,7 @@ async function main() {
     const routes = JSON.parse(await readFile(path.join(cfg.brainDir, 'routes.json'), 'utf8'))
     brain = new ArvinBrain({
       dir: cfg.brainDir, routes, client, timeZone: cfg.timeZone, account: cfg.appId,
+      github: cfg.notesGitDir ? await githubNotes(cfg.notesGitDir) : undefined,
       send: (chat, card, uuid) => sendMessage(client, chat, 'interactive', card, uuid),
     })
     await brain.start()
@@ -3131,7 +3195,7 @@ async function main() {
   const eventDispatcher = new lark.EventDispatcher({}).register({
     'im.message.receive_v1': async (data) => {
       // Do not await long-running work here: return immediately so the SDK acks the event.
-      handleMessage(client, data).catch(error => console.error('event handler error:', error))
+      handleMessage(client, data, brain).catch(error => console.error('event handler error:', error))
     },
     'im.chat.updated_v1': async (data) => {
       const chatId = data?.chat_id

@@ -272,3 +272,59 @@ test('an ambiguous delivery failure never causes a second text message', async t
   assert.equal(attempts.length, 3)
   assert.ok(attempts.every(m => m.uuid && m.uuid === attempts[0].uuid && m.msg_type === 'interactive'))
 })
+
+test('the foreground uses a completed article once and keeps ordinary messages and incomplete responses in chat', async t => {
+  const { client, cards } = capture()
+  const prompts = []
+  const brain = { github: {}, publishMessage: t.mock.fn(async () => {}) }
+  const sessionId = 'publish'
+  state.sessions[sessionId] = { id: sessionId, chatId: 'room2', chatType: 'group', title: 'test', ownerOpenId: 'reader' }
+  state.chats.room2 = { controlChatId: 'control', activeSessionId: sessionId, sessionIds: [sessionId] }
+  const previous = cfg.allowedOpenIds
+  cfg.allowedOpenIds = ['reader', 'other']
+  t.after(() => { cfg.allowedOpenIds = previous })
+  let complete = true
+  t.mock.method(runtime, 'queryPrompt', async (_id, blocks) => {
+    prompts.push(blocks[0].text)
+    return { ok: true, complete, text: '# 完整文章\n\n这是整理后的正文。' }
+  })
+  const receive = (id, text, openId = 'reader') => handleMessage(client, {
+    message: { message_id: id, chat_id: 'room2', chat_type: 'group', message_type: 'text', content: JSON.stringify({ text }) },
+    sender: { sender_id: { open_id: openId } },
+  }, brain)
+  await receive('save1', '帮我整理成飞书文档，同时保存到知识库')
+  assert.equal(brain.publishMessage.mock.callCount(), 1)
+  assert.equal(brain.publishMessage.mock.calls[0].arguments[0], 'both')
+  assert.match(prompts[0], /桥接服务负责发布/)
+  assert.equal(cards.length, 1)
+  await receive('save1', '同一条消息')
+  await receive('save2', '继续解释')
+  assert.equal(prompts[1], '继续解释')
+  await receive('save3', '保存到笔记', 'other')
+  complete = false
+  await receive('save4', '/doc')
+  assert.equal(brain.publishMessage.mock.callCount(), 1)
+  assert.equal(cards.at(-1)[0], '尚未发布 · 请确认内容')
+})
+
+test('mobile cards retain code, format tables vertically, shorten URLs and number continuations', async () => {
+  const cards = []
+  const client = { im: { message: { async create({ data }) { cards.push(JSON.parse(data.content)); return { code: 0 } } } } }
+  const fence = '\x60\x60\x60'
+  const long = 'https://example.org/' + 'x'.repeat(90)
+  const body = ['## **概览**', '|项目|状态|说明|', '|---|---|---|', '|**同步**|可用|自动提交|',
+    long + '。', fence + 'md', ('# http://example.org\n').repeat(300), fence].join('\n')
+  await sendCard(client, 'room', body, 'footer')
+  assert.equal(cards.length, 3)
+  const text = cards[0].elements[0].content
+  assert.ok(text.includes('**概览**\n\n**同步**\n- 状态：可用\n- 说明：自动提交'))
+  assert.ok(text.includes('[example.org](' + long + ')。'))
+  for (const card of cards) {
+    const page = card.elements[0].content
+    assert.ok(page.length <= 3000)
+    assert.equal(page.split(fence).length, 3)
+    assert.ok(page.includes('# http://example.org'))
+  }
+  assert.equal(cards[0].elements.at(-1).elements[0].content, '1 / 3')
+  assert.equal(cards.at(-1).elements.at(-1).elements[0].content, '3 / 3 · footer')
+})
